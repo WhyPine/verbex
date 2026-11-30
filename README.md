@@ -10,7 +10,7 @@ Verbex is a small, tokenizer-free (byte-level) model plus an integer-only engine
 
 It doesn't chat, follow instructions or summarize. If a value isn't written in the text, the field comes back `null`.
 
-> **Status:** v0.1 scaffold. The engine, schema compiler, bindings and training/export pipeline all work end to end. **No production model has been trained yet**, so the only models are random test models and a toy model trained on synthetic data. See [docs/DESIGN.md](docs/DESIGN.md).
+> **Status:** v0.2. The engine, schema compiler, bindings, long-document windowing, abstention calibration and the training/export pipeline all work end to end. **No production model has been trained yet**, so the only models are random test models and a toy model trained on synthetic data. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use it
 
@@ -49,12 +49,16 @@ let out = ex.extract(text, schema_json)?;
 
 Schemas can be JSON Schema (a documented subset), Pydantic v2 models, or Zod (via `zod-to-json-schema`). Anything the schema compiler doesn't support is rejected with an error instead of being silently reinterpreted.
 
+## Performance
+
+At base size (random weights, 16-thread x86-64), a 1 KB document with 10 fields takes about 0.2–0.3 s and a 4 KB document about 1.2 s. Documents longer than 8 KB are split into overlapping windows. Thread count and SIMD level never change the output; see [DESIGN.md §4.5](docs/DESIGN.md).
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `crates/verbex-core` | Integer engine, schema compiler, output assembly, canonical JSON |
-| `crates/verbex-cli` | `verbex` binary: `extract`, `plan`, `spec`, `random-model`, `hash-suite` |
+| `crates/verbex-cli` | `verbex` binary: `extract`, `plan`, `spec`, `bench`, `random-model`, `hash-suite` |
 | `crates/verbex-py` | Python wheel (PyO3 + maturin) |
 | `crates/verbex-wasm` | npm package (wasm-bindgen) |
 | `training/` | PyTorch twin of the engine with quantization-aware training, label alignment, exporter to `.vbx` |
@@ -71,7 +75,11 @@ pip install -e training; cd training; pytest -q
 python -m verbex_train.train --toy --config tiny --steps 1200 --out ../target/toy.vbx
 ```
 
-The toy run trains a tiny model on synthetic customer notes, exports it to integer form, then reports how often the float and integer models agree and how accurate the Rust engine is on held-out data.
+The toy run trains a tiny model on synthetic customer notes, exports it to integer form, then reports how often the float and integer models agree and how accurate the Rust engine is on held-out data. It fails if agreement drops below 95%. Then calibrate the abstention margins:
+
+```powershell
+python -m verbex_train.calibrate --model ../target/toy.vbx --toy 400 --precision 0.995 --out ../target/toy.cal.vbx
+```
 
 ## License
 

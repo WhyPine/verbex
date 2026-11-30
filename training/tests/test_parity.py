@@ -65,3 +65,20 @@ def test_export_matches_engine_spec_and_loads():
     assert set(r.data) == {"name", "city", "amount", "status"}
     for p in r.provenance:
         assert "Name: Ana Ito. Owes $12.50.".encode()[p.start : p.end].decode() == p.text
+
+
+def test_margins_roundtrip_and_effect():
+    from verbex import Extractor, _verbex
+
+    from verbex_train.calibrate import choose_margins, set_margins
+
+    model = _verbex.random_model_bytes(3)
+    text = "Name: Ana Ito. Owes $12.50. Status: paid."
+    huge = set_margins(model, [10**9] * 6)
+    r = Extractor(huge).extract(text, TOY_SCHEMA)
+    assert all(v is None for v in r.data.values())  # abstains everywhere
+    assert Extractor(huge).model_hash != Extractor(model).model_hash
+    # Threshold selection: leads 9,8 correct, 7 wrong -> margin 7 at precision 1.0.
+    rows = [(0, 9, True), (0, 8, True), (0, 7, False)] * 10
+    m, rep = choose_margins(rows, precision=1.0)
+    assert m[0] == 7 and rep["string"]["precision"] == 1.0

@@ -109,8 +109,9 @@ class Exporter:
         for k, v in (("ma", ma), ("sa", sa), ("mb", mb), ("sb", sb)):
             self.w.s(f"{name}.{k}", v)
 
-    def block(self, name: str, b: Block, s_x: float, s_kv: float | None, dh: int) -> float:
+    def block(self, name: str, b: Block, s_x: float, s_kv: float | None) -> float:
         """Exports one block; returns the residual output scale."""
+        dh = b.d // b.h
         o = {k: _s(v) for k, v in b.obs.items()}
         s_src = o["n1"] if s_kv is None else s_kv
         self.norm(f"{name}.norm1", b.norm1, o["n1"])
@@ -137,25 +138,24 @@ class Exporter:
     def run(self, margins: Iterable[int] = (0,) * 6) -> Writer:
         m, c, w = self.m, self.m.c, self.w
         ob = {k: _s(v) for k, v in m.obs.items()}
-        dh = c.d_model // c.n_heads
 
         # Embeddings: both tables share one scale; integer sum, then requantize.
         s_et = float(m.emb_scale())
         w.t("emb.byte", "i8", torch.clamp(torch.round(m.emb_byte.weight.detach().double().cpu() / s_et), -127, 127).to(torch.int64).numpy())
         wh = torch.clamp(torch.round(m.emb_hash.weight.detach().double().cpu() / s_et), -127, 127).to(torch.int64)
-        w.t("emb.hash", "i8", wh.view(c.n_ngrams, c.buckets, c.d_model).numpy())
+        w.t("emb.hash", "i8", wh.view(c.n_ngrams, c.buckets, c.d_local).numpy())
         em, es = to_fixed(s_et / ob["emb"])
         w.s("emb.mult", em)
         w.s("emb.shift", es)
 
         s = ob["emb"]
         for i, b in enumerate(m.local):
-            s = self.block(f"local.{i}", b, s, None, dh)
+            s = self.block(f"local.{i}", b, s, None)
         s_local = s
         self.linear("patch_in", m.patch_in, s_local, ob["patch_in"])
         s = ob["patch_in"]
         for i, b in enumerate(m.glob):
-            s = self.block(f"global.{i}", b, s, None, dh)
+            s = self.block(f"global.{i}", b, s, None)
         self.norm("global_norm", m.global_norm, ob["gn"])
         self.linear("refine", m.refine, ob["gn"], ob["refine"])
         self.add("refine_add", s_local, ob["refine"], ob["radd"])
@@ -164,7 +164,7 @@ class Exporter:
         self.linear("field_in", m.field_in, s_local, ob["field_in"])
         s = ob["field_in"]
         for i, b in enumerate(m.field):
-            s = self.block(f"field.{i}", b, s, ob["gn"], dh)
+            s = self.block(f"field.{i}", b, s, ob["gn"])
         self.norm("field_norm", m.field_norm, ob["fn"])
 
         self.linear("start_q", m.start_q, ob["fn"], ob["se"])

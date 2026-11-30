@@ -22,6 +22,9 @@ class Config:
     d_model: int = 512
     n_heads: int = 8
     d_ff: int = 2048
+    d_local: int = 128
+    n_heads_local: int = 4
+    d_ff_local: int = 512
     n_local: int = 2
     n_global: int = 12
     n_field: int = 4
@@ -31,12 +34,12 @@ class Config:
     ngram_max: int = 5
     buckets: int = 65536
     max_span: int = 256
-    max_doc_bytes: int = 65536
+    max_doc_bytes: int = 8192
     max_query_bytes: int = 512
 
     @staticmethod
     def tiny() -> "Config":
-        return Config(d_model=32, n_heads=4, d_ff=64, n_local=1, n_global=2, n_field=1, window=8,
+        return Config(d_model=32, n_heads=4, d_ff=64, d_local=16, n_heads_local=2, d_ff_local=32, n_local=1, n_global=2, n_field=1, window=8,
                       p_max=8, ngram_min=3, ngram_max=4, buckets=257, max_span=64,
                       max_doc_bytes=65536, max_query_bytes=256)
 
@@ -105,15 +108,14 @@ class RMSNorm(nn.Module):
 class Block(nn.Module):
     """Pre-norm block; observers mirror the engine's requantization points."""
 
-    def __init__(self, c: Config):
+    def __init__(self, d: int, n_heads: int, d_ff: int):
         super().__init__()
-        d = c.d_model
-        self.h = c.n_heads
+        self.d, self.h = d, n_heads
         self.norm1 = RMSNorm(d)
         self.wq, self.wk, self.wv, self.wo = (QLinear(d, d) for _ in range(4))
         self.norm2 = RMSNorm(d)
-        self.ff1 = QLinear(d, c.d_ff)
-        self.ff2 = QLinear(c.d_ff, d)
+        self.ff1 = QLinear(d, d_ff)
+        self.ff2 = QLinear(d_ff, d)
         names = ["n1", "q", "k", "v", "attn", "wo", "add1", "n2", "ff1", "gelu", "ff2", "add2"]
         self.obs = nn.ModuleDict({n: Observer() for n in names})
 
@@ -140,24 +142,24 @@ class VerbexModel(nn.Module):
     def __init__(self, c: Config):
         super().__init__()
         self.c = c
-        d = c.d_model
-        self.emb_byte = nn.Embedding(256, d)
-        self.emb_hash = nn.Embedding(c.n_ngrams * c.buckets, d)
+        d, dl = c.d_model, c.d_local
+        self.emb_byte = nn.Embedding(256, dl)
+        self.emb_hash = nn.Embedding(c.n_ngrams * c.buckets, dl)
         nn.init.normal_(self.emb_byte.weight, std=0.5)
         nn.init.normal_(self.emb_hash.weight, std=0.5)
-        self.local = nn.ModuleList(Block(c) for _ in range(c.n_local))
-        self.patch_in = QLinear(d, d)
-        self.glob = nn.ModuleList(Block(c) for _ in range(c.n_global))
+        self.local = nn.ModuleList(Block(dl, c.n_heads_local, c.d_ff_local) for _ in range(c.n_local))
+        self.patch_in = QLinear(dl, d)
+        self.glob = nn.ModuleList(Block(d, c.n_heads, c.d_ff) for _ in range(c.n_global))
         self.global_norm = RMSNorm(d)
-        self.refine = QLinear(d, d)
-        self.byte_norm = RMSNorm(d)
-        self.field_in = QLinear(d, d)
-        self.field = nn.ModuleList(Block(c) for _ in range(c.n_field))
+        self.refine = QLinear(d, dl)
+        self.byte_norm = RMSNorm(dl)
+        self.field_in = QLinear(dl, d)
+        self.field = nn.ModuleList(Block(d, c.n_heads, c.d_ff) for _ in range(c.n_field))
         self.field_norm = RMSNorm(d)
-        self.start_q = QLinear(d, d)
-        self.end_q = QLinear(d, d)
+        self.start_q = QLinear(d, dl)
+        self.end_q = QLinear(d, dl)
         self.choice_q = QLinear(d, d)
-        self.cand_in = QLinear(d, d)
+        self.cand_in = QLinear(dl, d)
         self.null_w = nn.Parameter(torch.zeros(d))
         self.null_b = nn.Parameter(torch.zeros(()))
         names = ["emb", "patch_in", "gn", "refine", "radd", "bn", "field_in", "fn", "se", "cq", "ci"]
@@ -206,11 +208,11 @@ class VerbexModel(nn.Module):
         """Single document. ids [T]; ngrams [K,T]; patch_idx [T] long. Returns (bytes [T,d], patches [P,d])."""
         T = ids.shape[0]
         if T == 0:  # engine: empty document -> no bytes, no patches, all leaves null
-            z = torch.zeros(0, self.c.d_model, device=ids.device)
-            return z, z
+            return (torch.zeros(0, self.c.d_local, device=ids.device),
+                    torch.zeros(0, self.c.d_model, device=ids.device))
         x = self.local_encode(ids[None], ngrams[None], torch.ones(1, T, dtype=torch.bool, device=ids.device))[0]
-        d = x.shape[-1]
-        sums = torch.zeros(n_patches, d, device=x.device).index_add_(0, patch_idx, x)
+        dl = x.shape[-1]
+        sums = torch.zeros(n_patches, dl, device=x.device).index_add_(0, patch_idx, x)
         counts = torch.zeros(n_patches, device=x.device).index_add_(0, patch_idx, torch.ones(T, device=x.device))
         p = self.obs["patch_in"](self.patch_in(sums / counts.clamp(min=1)[:, None]))[None]
         full = torch.ones(1, n_patches, n_patches, dtype=torch.bool, device=x.device)

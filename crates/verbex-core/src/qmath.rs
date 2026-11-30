@@ -101,6 +101,24 @@ impl QLinear {
         self.forward(x, &mut out);
         out
     }
+
+    /// Batched forward over `x.len() / n_in` rows (flat, row-major), parallel
+    /// over rows and SIMD-dispatched. Bit-identical to calling `forward` per row.
+    pub fn forward_rows(&self, x: &[i8]) -> Vec<i8> {
+        debug_assert_eq!(x.len() % self.n_in, 0);
+        let rows = x.len() / self.n_in;
+        let mut out = vec![0i8; rows * self.n_out];
+        crate::par::for_rows(&mut out, self.n_out, self.n_in * self.n_out, |first, chunk| {
+            let n = chunk.len() / self.n_out;
+            let mut acc = vec![0i32; chunk.len()];
+            crate::par::matmul(&self.w, self.n_in, &x[first * self.n_in..(first + n) * self.n_in], &mut acc);
+            for (i, (o, &a)) in chunk.iter_mut().zip(&acc).enumerate() {
+                let c = i % self.n_out;
+                *o = requant(a as i64 + self.bias[c] as i64, self.mult[c], self.shift[c]);
+            }
+        });
+        out
+    }
 }
 
 /// Integer RMSNorm. The input scale cancels, so one static output scale suffices.

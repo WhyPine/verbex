@@ -1,6 +1,6 @@
 # Verbex: design
 
-**Status:** draft v0.1 (2026-11-29). This scaffold implements the inference engine, the schema compiler, output assembly, and the training/export skeleton. No model has been trained yet.
+**Status:** draft v0.2 (2026-11-29). This scaffold implements the inference engine, the schema compiler, output assembly, and the training/export skeleton. No model has been trained yet.
 
 Verbex is a small model, plus an engine around it, that does exactly one thing: it turns unstructured text into JSON that matches a schema you give it. It cannot chat or write prose. It also cannot output a text value that does not appear in the input.
 
@@ -95,17 +95,30 @@ Trailing spaces therefore attach to the patch before them, each punctuation byte
 
 | Component | What it does | v0 size |
 |---|---|---|
-| Byte embedding | `E_byte[b] + Σ_{n=3..5} E_hash_n[FNV1a32(b_{i-n+1..i}) mod B]`, the hashed n-gram embeddings from BLT | d=512, B=65,536 per n |
-| Local encoder | Transformer over bytes with **windowed** bidirectional attention (±W bytes), so cost grows linearly with document length | 2 layers, W=64 |
-| Patch pooling | Mean of the byte states in each patch (rounding integer division) | — |
+| Byte embedding | `E_byte[b] + Σ_{n=3..5} E_hash_n[FNV1a32(b_{i-n+1..i}) mod B]`, the hashed n-gram embeddings from BLT | d_local=128, B=65,536 per n |
+| Local encoder | Transformer over bytes with **windowed** bidirectional attention (±W bytes), so cost grows linearly with document length. As in BLT, it is narrow (`d_local`), because it runs on every byte. | 2 layers, d_local=128, 4 heads, W=64 |
+| Patch pooling | Mean of the byte states in each patch (rounding integer division), projected from d_local to d | — |
 | Global encoder | Full bidirectional self-attention over patches | 12 layers, d=512, 8 heads |
-| Byte refine | `byte' = byte + Proj(patch_state[patch_of(byte)])` | — |
+| Byte refine | `byte' = byte + Proj_{d→d_local}(patch_state[patch_of(byte)])` | — |
 | Field encoder | Query bytes go through the shared local encoder and are mean-pooled into one field vector. Then `L_f` cross-attention layers run, where the field attends to the patch states. | 4 layers |
-| Span head | `start_i = ⟨W_s f, byte'_i⟩`, `end_i = ⟨W_e f, byte'_i⟩`; the best (s, e) is chosen with s ≤ e < s + L_max | L_max = 256 |
+| Span head | `start_i = ⟨W_s f, byte'_i⟩`, `end_i = ⟨W_e f, byte'_i⟩` (W_s, W_e: d→d_local); the best (s, e) is chosen with s ≤ e < s + L_max | L_max = 256 |
 | Choice head | `score_k = ⟨W_c f, pool(candidate_k)⟩` | — |
 | Null head | `null = ⟨w_n, f⟩ + b_n` | — |
 
-About 100M parameters in the transformer, plus about 100M in the hash-embedding tables (int8, about 200 MB on disk). The hash tables can be shrunk or pruned for edge targets.
+About 50M parameters in the global and field transformers, plus about 25M in the hash-embedding tables (int8, about 75 MB on disk). The hash tables can be shrunk or pruned for edge targets.
+
+**Cross-attention keys and values are field-independent.** They are computed once per document (`DocState::field_kv`), not once per field.
+
+### 4.5 Performance (random base-config weights; 16-thread x86-64, AVX2; engine v0.2)
+
+| Document | Fields | Time |
+|---|---|---|
+| 1 KB | 10 | ≈0.2–0.3 s |
+| 4 KB | 10 | ≈1.1–1.3 s (≈6 s single-threaded) |
+| 4 KB | 50 | ≈1.7 s |
+| 8 KB | 10 | ≈3.4 s |
+
+Over 90% of the time goes to the 12-layer global transformer over about 1,500 patches. That's about 80 G integer ops, at about 15 GOPS per core. Before the d_local and kernel work, the 4 KB case took 23 s. Parallelism covers matrix rows, attention rows and fields; SIMD is chosen at runtime (AVX2 on x86, NEON baseline on ARM). None of this changes outputs: integer sums are order-independent, and `thread_count_does_not_change_output` and the golden digests check it. Next steps: VNNI/dot-product kernels, and a smaller `n_global` for edge configs.
 
 **Fields are independent.** Fields do not attend to each other, so adding, removing or reordering fields in a schema never changes the value of any other field. That property is useful in its own right for plug-and-play use, and it is tested.
 
@@ -140,6 +153,7 @@ Precedent: I-BERT (Kim et al., 2021) showed that integer-only BERT inference cos
 ## 6. Output assembly
 
 1. **UTF-8 snapping:** a span that starts or ends inside a multi-byte character is widened to the nearest character boundaries. A span that is still invalid UTF-8 becomes null, with a warning.
+   **Token-cut guard** (`number`, `integer`, date): a span that starts or ends inside a run of ASCII letters or digits becomes null, with a warning. For example, `7.99` taken from `9707.99` can't be a faithful reading. This turned the toy model's remaining number errors into abstentions. Plain strings may legitimately be substrings, so they are exempt.
 2. **Normalization** (`normalize.rs`) is fixed code, never the model:
    - `number` / `integer`: currency symbols, spaces and thousands separators are stripped. Only a short marker of up to 4 characters with no spaces (`$`, `EUR`, `kg`, `%`) may surround the number. A span with real text around a number is rejected, so a sloppy span cannot pass as a clean value. The decimal separator is decided by fixed rules, or set per field with `x-verbex-decimal`. The number is emitted as an **exact decimal JSON number token**, never routed through a float.
    - `string` with `format: date`: the value goes to ISO 8601 `YYYY-MM-DD` using a fixed set of patterns. Day-first or month-first is a per-field option (`x-verbex-dayfirst`) and defaults to month-first.
@@ -180,7 +194,9 @@ Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
    - Augment with schema paraphrases (renamed keys, rewritten descriptions, shuffled field order) and byte-level OCR noise.
 3. **Quantization-aware training.** Fake-quant int8 runs in the PyTorch model, and the training-time patching is the exact patching used at inference.
 4. **Export** (`export.py`) computes the scales, multipliers and lookup tables and writes the `.vbx` file.
-5. **Calibration.** The null margins are tuned per kind on held-out data using the **integer engine** through the Python binding, not the float model.
+5. **Calibration** (`calibrate.py`). The null margins are tuned per kind on held-out data using the **integer engine** through the Python binding, not the float model. `Extractor::leaf_scores` reports each leaf's best candidate, its raw lead over null, and the exact value the engine would emit. For each kind, calibration picks the lowest integer margin whose emitted values reach the target precision, and writes it into the `.vbx`.
+   - "Correct" is judged on the normalized emitted value, so `$12.50` and `12.50` agree.
+   - Candidates the engine's own guards would null are excluded, because they are never emitted.
 
 ---
 
@@ -208,7 +224,13 @@ Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
 
 ## 10. Known limitations and roadmap
 
-- **Long documents:** v0 limits input to `max_doc_bytes` (64 KiB by default) and returns an error beyond that. v0.2 adds deterministic windowing: fixed windows aligned to patch boundaries, the best logit per field across windows, and ties going to the earliest window.
+- **Long documents** (implemented in v0.2, `window.rs`):
+  - Inputs longer than `max_doc_bytes` (8 KiB in base) are split into windows whose boundaries are patch starts of the full document. The overlap is `2·max_span`, so any emittable span fits inside a window.
+  - **Scalar leaves** take the window with the largest `best − (null + margin)`, with ties going to the earliest window.
+  - **Arrays** concatenate the items from all windows in document order, drop exact duplicates from the overlaps, and truncate to `max_items`.
+  - Documents that fit in one window take the unchanged single-window path. A second golden digest covers the windowed path on every platform.
+  - The hard ceiling is 64 MiB.
+  - Known limit: items consisting only of choices that are identical across windows are merged.
 - **Values that need inference** are out of scope by design (see the non-goals).
 - **Tables and layout:** the input is text only. Use Docling, Marker or similar upstream to turn PDFs into text first. Layout tokens are a possible extension.
 - **Training compute and data licensing:** these are open questions for the project, not for the engine.

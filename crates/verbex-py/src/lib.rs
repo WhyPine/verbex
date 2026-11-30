@@ -32,6 +32,17 @@ impl Extractor {
         self.inner.model_hash()
     }
 
+    /// Calibration scores per leaf as JSON (see Extractor::leaf_scores).
+    fn leaf_scores_json(&self, py: Python<'_>, text: &str, schema_json: &str) -> PyResult<String> {
+        let (t, s) = (text.to_owned(), schema_json.to_owned());
+        py.allow_threads(|| {
+            let schema: serde_json::Value =
+                serde_json::from_str(&s).map_err(|e| verbex_core::Error::Schema(e.to_string()))?;
+            self.inner.leaf_scores(&t, &schema).map(|v| v.to_string())
+        })
+        .map_err(to_py)
+    }
+
     /// Returns (canonical data JSON, full result JSON). Releases the GIL.
     fn extract_json(&self, py: Python<'_>, text: &str, schema_json: &str) -> PyResult<(String, String)> {
         let (t, s) = (text.to_owned(), schema_json.to_owned());
@@ -75,10 +86,25 @@ fn trace(model_bytes: &[u8], text: &str, query: &str) -> PyResult<String> {
     Ok(m.trace(text.as_bytes(), query.as_bytes()).to_string())
 }
 
+/// Canonical JSON of the value the engine would emit for `raw` text in the
+/// first leaf of `schema_json` (None if it would be null). For calibration.
+#[pyfunction]
+fn normalize_leaf(schema_json: &str, path: &str, raw: &str) -> PyResult<Option<String>> {
+    let plan = verbex_core::schema::compile_str(schema_json).map_err(to_py)?;
+    let leaf = plan
+        .leaves
+        .iter()
+        .find(|l| l.path_str == path)
+        .ok_or_else(|| PyValueError::new_err(format!("no leaf {path}")))?;
+    let pred = verbex_core::Prediction::Span { start: 0, end: raw.len() };
+    Ok(verbex_core::assemble::emitted_value(leaf, &pred, raw.as_bytes()))
+}
+
 #[pymodule]
 fn _verbex(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Extractor>()?;
     m.add_function(wrap_pyfunction!(trace, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_leaf, m)?)?;
     m.add_function(wrap_pyfunction!(compile_plan, m)?)?;
     m.add_function(wrap_pyfunction!(param_spec, m)?)?;
     m.add_function(wrap_pyfunction!(random_model_bytes, m)?)?;

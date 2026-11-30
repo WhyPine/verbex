@@ -59,6 +59,45 @@ impl Extractor<Model> {
     }
 }
 
+impl Extractor<Model> {
+    /// Calibration data: for every leaf, the best candidate across windows and
+    /// its raw lead over null (`best_logit - null_logit`, margin not applied).
+    /// The leaf is emitted iff `lead > margin[kind]`.
+    pub fn leaf_scores(&self, text: &str, schema: &serde_json::Value) -> Result<serde_json::Value> {
+        let plan = compile(schema)?;
+        let windows = self.predictor.decide_windows(text.as_bytes(), &plan)?;
+        let leaves: Vec<serde_json::Value> = plan
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                let mut best: Option<(i64, &crate::Prediction)> = None;
+                for w in &windows {
+                    let d = &w[i];
+                    if let (Some(b), Some(p)) = (d.best_logit, d.candidate.as_ref()) {
+                        let lead = b - d.null_logit;
+                        if best.is_none_or(|(x, _)| lead > x) {
+                            best = Some((lead, p));
+                        }
+                    }
+                }
+                let value = best.and_then(|(_, p)| crate::assemble::emitted_value(leaf, p, text.as_bytes()));
+                let (lead, cand) = match best {
+                    Some((l, crate::Prediction::Span { start, end })) => (Some(l), serde_json::json!({"span": [start, end]})),
+                    Some((l, crate::Prediction::Choice(k))) => (Some(l), serde_json::json!({"choice": k})),
+                    _ => (None, serde_json::Value::Null),
+                };
+                serde_json::json!({
+                    "path": leaf.path_str, "kind": leaf.kind.name(),
+                    "margin_index": crate::model::margin_index(&leaf.kind),
+                    "lead": lead, "candidate": cand, "value": value,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({"leaves": leaves}))
+    }
+}
+
 impl<P: Predictor> Extractor<P> {
     pub fn with_predictor(predictor: P) -> Self {
         Extractor { predictor }

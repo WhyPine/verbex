@@ -2,13 +2,16 @@
 //!
 //! No floating point is allowed in this module (clippy-enforced). All rounding
 //! and tie-breaking rules are fixed, so a given (model, schema, text) yields the
-//! same bytes on every platform.
+//! same bytes on every platform, thread count and SIMD level.
+//!
+//! Activations are flat row-major `Vec<i8>` buffers (`rows * width`).
 #![deny(clippy::float_arithmetic)]
 
 use crate::error::{Error, Result};
 use crate::hash::ngram_bucket;
+use crate::par;
 use crate::patch::{patch_index_of_bytes, patch_starts};
-use crate::predict::{Prediction, Predictor};
+use crate::predict::Prediction;
 use crate::qmath::*;
 use crate::schema::{FieldPlan, LeafKind};
 use crate::store::{DType, TensorStore};
@@ -18,9 +21,14 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
+    /// Global (patch / field) width.
     pub d_model: usize,
     pub n_heads: usize,
     pub d_ff: usize,
+    /// Local (byte-level) encoder width; small, as in BLT.
+    pub d_local: usize,
+    pub n_heads_local: usize,
+    pub d_ff_local: usize,
     pub n_local: usize,
     pub n_global: usize,
     pub n_field: usize,
@@ -39,16 +47,20 @@ impl Config {
     /// v0 target configuration (DESIGN.md §4.3).
     pub fn base() -> Self {
         Config {
-            d_model: 512, n_heads: 8, d_ff: 2048, n_local: 2, n_global: 12, n_field: 4,
+            d_model: 512, n_heads: 8, d_ff: 2048,
+            d_local: 128, n_heads_local: 4, d_ff_local: 512,
+            n_local: 2, n_global: 12, n_field: 4,
             window: 64, p_max: 8, ngram_min: 3, ngram_max: 5, buckets: 65_536,
-            max_span: 256, max_doc_bytes: 65_536, max_query_bytes: 512,
+            max_span: 256, max_doc_bytes: 8_192, max_query_bytes: 512,
         }
     }
 
     /// Tiny configuration for tests and demos.
     pub fn tiny() -> Self {
         Config {
-            d_model: 32, n_heads: 4, d_ff: 64, n_local: 1, n_global: 2, n_field: 1,
+            d_model: 32, n_heads: 4, d_ff: 64,
+            d_local: 16, n_heads_local: 2, d_ff_local: 32,
+            n_local: 1, n_global: 2, n_field: 1,
             window: 8, p_max: 8, ngram_min: 3, ngram_max: 4, buckets: 257,
             max_span: 64, max_doc_bytes: 65_536, max_query_bytes: 256,
         }
@@ -62,13 +74,18 @@ impl Config {
         let ok = self.d_model > 0
             && self.n_heads > 0
             && self.d_model % self.n_heads == 0
+            && self.d_local > 0
+            && self.n_heads_local > 0
+            && self.d_local % self.n_heads_local == 0
             && self.d_model <= 8192
             && self.d_ff <= 32768
+            && self.d_ff_local <= 32768
             && self.ngram_min >= 1
             && self.ngram_max >= self.ngram_min
             && self.buckets > 0
             && self.p_max > 0
-            && self.max_span > 0;
+            && self.max_span > 0
+            && self.max_doc_bytes > 0;
         if ok { Ok(()) } else { Err(Error::Model("invalid config".into())) }
     }
 }
@@ -122,8 +139,7 @@ impl ParamSpec {
             self.scalars.push(format!("{p}.{s}"));
         }
     }
-    fn block(&mut self, p: &str, c: &Config) {
-        let d = c.d_model;
+    fn block(&mut self, p: &str, d: usize, d_ff: usize) {
         self.norm(&format!("{p}.norm1"), d);
         for n in ["wq", "wk", "wv", "wo"] {
             self.linear(&format!("{p}.{n}"), d, d);
@@ -133,39 +149,39 @@ impl ParamSpec {
         }
         self.add(&format!("{p}.add1"));
         self.norm(&format!("{p}.norm2"), d);
-        self.linear(&format!("{p}.ff1"), d, c.d_ff);
+        self.linear(&format!("{p}.ff1"), d, d_ff);
         self.t(format!("{p}.gelu"), DType::I8, &[256]);
-        self.linear(&format!("{p}.ff2"), c.d_ff, d);
+        self.linear(&format!("{p}.ff2"), d_ff, d);
         self.add(&format!("{p}.add2"));
     }
 }
 
 pub fn param_spec(c: &Config) -> ParamSpec {
-    let d = c.d_model;
+    let (d, dl) = (c.d_model, c.d_local);
     let mut s = ParamSpec::default();
-    s.t("emb.byte".into(), DType::I8, &[256, d]);
-    s.t("emb.hash".into(), DType::I8, &[c.n_ngrams(), c.buckets as usize, d]);
+    s.t("emb.byte".into(), DType::I8, &[256, dl]);
+    s.t("emb.hash".into(), DType::I8, &[c.n_ngrams(), c.buckets as usize, dl]);
     s.scalars.extend(["emb.mult".to_string(), "emb.shift".to_string()]);
     for i in 0..c.n_local {
-        s.block(&format!("local.{i}"), c);
+        s.block(&format!("local.{i}"), dl, c.d_ff_local);
     }
-    s.linear("patch_in", d, d);
+    s.linear("patch_in", dl, d);
     for i in 0..c.n_global {
-        s.block(&format!("global.{i}"), c);
+        s.block(&format!("global.{i}"), d, c.d_ff);
     }
     s.norm("global_norm", d);
-    s.linear("refine", d, d);
+    s.linear("refine", d, dl);
     s.add("refine_add");
-    s.norm("byte_norm", d);
-    s.linear("field_in", d, d);
+    s.norm("byte_norm", dl);
+    s.linear("field_in", dl, d);
     for i in 0..c.n_field {
-        s.block(&format!("field.{i}"), c);
+        s.block(&format!("field.{i}"), d, c.d_ff);
     }
     s.norm("field_norm", d);
-    s.linear("start_q", d, d);
-    s.linear("end_q", d, d);
+    s.linear("start_q", d, dl);
+    s.linear("end_q", d, dl);
     s.linear("choice_q", d, d);
-    s.linear("cand_in", d, d);
+    s.linear("cand_in", dl, d);
     s.t("null.w".into(), DType::I8, &[d]);
     s.scalars.extend(
         ["null.bias", "null.mult", "null.shift", "span.mult", "span.shift", "choice.mult", "choice.shift"]
@@ -186,9 +202,12 @@ struct Norm {
 }
 
 impl Norm {
-    fn apply(&self, x: &[i8]) -> Vec<i8> {
+    fn rows(&self, x: &[i8]) -> Vec<i8> {
+        let d = self.g.len();
         let mut out = vec![0i8; x.len()];
-        rmsnorm(x, &self.g, self.shift, &mut out);
+        for (xr, or) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+            rmsnorm(xr, &self.g, self.shift, or);
+        }
         out
     }
 }
@@ -210,6 +229,8 @@ impl AddQ {
 }
 
 struct Block {
+    d: usize,
+    n_heads: usize,
     norm1: Norm,
     wq: QLinear,
     wk: QLinear,
@@ -225,6 +246,12 @@ struct Block {
     gelu: Box<[i8; 256]>,
     ff2: QLinear,
     add2: AddQ,
+}
+
+/// Precomputed keys/values (flat `rows * d`).
+struct Kv {
+    k: Vec<i8>,
+    v: Vec<i8>,
 }
 
 pub struct Model {
@@ -293,10 +320,11 @@ fn load_add(s: &TensorStore, p: &str) -> Result<AddQ> {
         sb: sc_u8(s, &format!("{p}.sb"))?,
     })
 }
-fn load_block(s: &TensorStore, p: &str, c: &Config) -> Result<Block> {
-    let d = c.d_model;
+fn load_block(s: &TensorStore, p: &str, d: usize, n_heads: usize, d_ff: usize) -> Result<Block> {
     let gelu: [i8; 256] = s.i8s(&format!("{p}.gelu"), &[256])?.try_into().unwrap();
     Ok(Block {
+        d,
+        n_heads,
         norm1: load_norm(s, &format!("{p}.norm1"), d)?,
         wq: load_linear(s, &format!("{p}.wq"), d, d)?,
         wk: load_linear(s, &format!("{p}.wk"), d, d)?,
@@ -308,19 +336,35 @@ fn load_block(s: &TensorStore, p: &str, c: &Config) -> Result<Block> {
         out_shift: sc_u8(s, &format!("{p}.attn.out_shift"))?,
         add1: load_add(s, &format!("{p}.add1"))?,
         norm2: load_norm(s, &format!("{p}.norm2"), d)?,
-        ff1: load_linear(s, &format!("{p}.ff1"), d, c.d_ff)?,
+        ff1: load_linear(s, &format!("{p}.ff1"), d, d_ff)?,
         gelu: Box::new(gelu),
-        ff2: load_linear(s, &format!("{p}.ff2"), c.d_ff, d)?,
+        ff2: load_linear(s, &format!("{p}.ff2"), d_ff, d)?,
         add2: load_add(s, &format!("{p}.add2"))?,
     })
 }
 
 /// Encoded document, computed once per `extract` call.
 pub struct DocState {
-    /// Refined, normalized byte states (span-head keys).
-    bytes: Vec<Vec<i8>>,
-    /// Normalized patch states (cross-attention keys/values for fields).
-    patches: Vec<Vec<i8>>,
+    n_bytes: usize,
+    /// Refined, normalized byte states, `n_bytes * d_local` (span-head keys).
+    bytes: Vec<i8>,
+    /// Normalized patch states, `n_patches * d_model`.
+    patches: Vec<i8>,
+    n_patches: usize,
+    /// Cross-attention keys/values over the patches, one per field block.
+    /// Field-independent, so computed once per document.
+    field_kv: Vec<Kv>,
+}
+
+fn pool_mean(x: &[i8], d: usize) -> Vec<i8> {
+    let n = (x.len() / d).max(1) as i64;
+    let mut sums = vec![0i64; d];
+    for r in x.chunks_exact(d) {
+        for (s, &v) in sums.iter_mut().zip(r) {
+            *s += v as i64;
+        }
+    }
+    sums.into_iter().map(|s| clamp_i8(round_div(s, n))).collect()
 }
 
 impl Model {
@@ -333,33 +377,36 @@ impl Model {
     pub fn from_store(s: &TensorStore, fingerprint: [u8; 32]) -> Result<Self> {
         let c: Config = serde_json::from_value(s.config.clone()).map_err(|e| Error::Model(format!("bad config: {e}")))?;
         c.validate()?;
-        let d = c.d_model;
+        let (d, dl) = (c.d_model, c.d_local);
         let margins_v = s.i32s("margins", &[6])?;
         let mut margins = [0i64; 6];
         for (m, v) in margins.iter_mut().zip(margins_v) {
             *m = v as i64;
         }
         let exp_lut: [u32; 256] = s.u32s("exp_lut", &[256])?.try_into().unwrap();
+        let blocks = |prefix: &str, n: usize, d: usize, h: usize, ff: usize| -> Result<Vec<Block>> {
+            (0..n).map(|i| load_block(s, &format!("{prefix}.{i}"), d, h, ff)).collect()
+        };
         Ok(Model {
             fingerprint,
-            emb_byte: s.i8s("emb.byte", &[256, d])?,
-            emb_hash: s.i8s("emb.hash", &[c.n_ngrams(), c.buckets as usize, d])?,
+            emb_byte: s.i8s("emb.byte", &[256, dl])?,
+            emb_hash: s.i8s("emb.hash", &[c.n_ngrams(), c.buckets as usize, dl])?,
             emb_mult: sc_i32(s, "emb.mult")?,
             emb_shift: sc_u8(s, "emb.shift")?,
-            local: (0..c.n_local).map(|i| load_block(s, &format!("local.{i}"), &c)).collect::<Result<_>>()?,
-            patch_in: load_linear(s, "patch_in", d, d)?,
-            global: (0..c.n_global).map(|i| load_block(s, &format!("global.{i}"), &c)).collect::<Result<_>>()?,
+            local: blocks("local", c.n_local, dl, c.n_heads_local, c.d_ff_local)?,
+            patch_in: load_linear(s, "patch_in", dl, d)?,
+            global: blocks("global", c.n_global, d, c.n_heads, c.d_ff)?,
             global_norm: load_norm(s, "global_norm", d)?,
-            refine: load_linear(s, "refine", d, d)?,
+            refine: load_linear(s, "refine", d, dl)?,
             refine_add: load_add(s, "refine_add")?,
-            byte_norm: load_norm(s, "byte_norm", d)?,
-            field_in: load_linear(s, "field_in", d, d)?,
-            field: (0..c.n_field).map(|i| load_block(s, &format!("field.{i}"), &c)).collect::<Result<_>>()?,
+            byte_norm: load_norm(s, "byte_norm", dl)?,
+            field_in: load_linear(s, "field_in", dl, d)?,
+            field: blocks("field", c.n_field, d, c.n_heads, c.d_ff)?,
             field_norm: load_norm(s, "field_norm", d)?,
-            start_q: load_linear(s, "start_q", d, d)?,
-            end_q: load_linear(s, "end_q", d, d)?,
+            start_q: load_linear(s, "start_q", d, dl)?,
+            end_q: load_linear(s, "end_q", d, dl)?,
             choice_q: load_linear(s, "choice_q", d, d)?,
-            cand_in: load_linear(s, "cand_in", d, d)?,
+            cand_in: load_linear(s, "cand_in", dl, d)?,
             null_w: s.i8s("null.w", &[d])?,
             null_bias: s.scalar("null.bias")?,
             null_mult: sc_i32(s, "null.mult")?,
@@ -376,85 +423,106 @@ impl Model {
 
     // -- building blocks ----------------------------------------------------
 
-    fn embed(&self, bytes: &[u8]) -> Vec<Vec<i8>> {
+    fn embed(&self, bytes: &[u8]) -> Vec<i8> {
         let c = &self.config;
-        let d = c.d_model;
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut acc = vec![0i32; d];
-        for i in 0..bytes.len() {
-            let row = &self.emb_byte[bytes[i] as usize * d..][..d];
-            for (a, &w) in acc.iter_mut().zip(row) {
-                *a = w as i32;
-            }
-            for (k, n) in (c.ngram_min..=c.ngram_max).enumerate() {
-                if let Some(b) = ngram_bucket(bytes, i, n, c.buckets) {
-                    let off = (k * c.buckets as usize + b as usize) * d;
-                    for (a, &w) in acc.iter_mut().zip(&self.emb_hash[off..off + d]) {
-                        *a += w as i32;
+        let dl = c.d_local;
+        let mut out = vec![0i8; bytes.len() * dl];
+        par::for_rows(&mut out, dl, dl * 4, |first, chunk| {
+            let mut acc = vec![0i32; dl];
+            for (r, orow) in chunk.chunks_exact_mut(dl).enumerate() {
+                let i = first + r;
+                for (a, &w) in acc.iter_mut().zip(&self.emb_byte[bytes[i] as usize * dl..][..dl]) {
+                    *a = w as i32;
+                }
+                for (k, n) in (c.ngram_min..=c.ngram_max).enumerate() {
+                    if let Some(b) = ngram_bucket(bytes, i, n, c.buckets) {
+                        let off = (k * c.buckets as usize + b as usize) * dl;
+                        for (a, &w) in acc.iter_mut().zip(&self.emb_hash[off..off + dl]) {
+                            *a += w as i32;
+                        }
                     }
                 }
+                for (o, &a) in orow.iter_mut().zip(&acc) {
+                    *o = requant(a as i64, self.emb_mult, self.emb_shift);
+                }
             }
-            out.push(acc.iter().map(|&a| requant(a as i64, self.emb_mult, self.emb_shift)).collect());
-        }
+        });
         out
     }
 
-    /// Pre-norm transformer block. `kv = None` is self-attention (optionally
-    /// windowed); `Some(kv)` is cross-attention onto already-normalized rows.
-    fn block(&self, b: &Block, x: &mut [Vec<i8>], kv: Option<&[Vec<i8>]>, window: Option<usize>) {
-        let c = &self.config;
-        let (d, h) = (c.d_model, c.n_heads);
-        let dh = d / h;
-        let xn: Vec<Vec<i8>> = x.iter().map(|r| b.norm1.apply(r)).collect();
-        let src: &[Vec<i8>] = kv.unwrap_or(&xn);
-        let q: Vec<Vec<i8>> = xn.iter().map(|r| b.wq.forward_vec(r)).collect();
-        let k: Vec<Vec<i8>> = src.iter().map(|r| b.wk.forward_vec(r)).collect();
-        let v: Vec<Vec<i8>> = src.iter().map(|r| b.wv.forward_vec(r)).collect();
-        let n_kv = src.len();
-
-        let mut logits: Vec<i64> = Vec::new();
-        let mut probs: Vec<u32> = Vec::new();
-        let mut attn = vec![0i8; d];
-        let mut tmp = vec![0i8; d];
-        for i in 0..x.len() {
-            let (lo, hi) = match (window, kv) {
-                (Some(w), None) => (i.saturating_sub(w), (i + w + 1).min(n_kv)),
-                _ => (0, n_kv),
-            };
-            if lo >= hi {
-                continue;
-            }
-            for head in 0..h {
-                let hs = head * dh..(head + 1) * dh;
-                logits.clear();
-                for j in lo..hi {
-                    let s = dot_i8(&q[i][hs.clone()], &k[j][hs.clone()]) as i64;
-                    logits.push(requant_wide(s, b.score_mult, b.score_shift));
-                }
-                probs.resize(logits.len(), 0);
-                softmax(&logits, &self.exp_lut, &mut probs);
-                for ch in hs.clone() {
-                    let mut o: i64 = 0;
-                    for (t, j) in (lo..hi).enumerate() {
-                        o += probs[t] as i64 * v[j][ch] as i64;
-                    }
-                    attn[ch] = requant(o, b.out_mult, b.out_shift);
-                }
-            }
-            b.wo.forward(&attn, &mut tmp);
-            b.add1.apply(&mut x[i], &tmp);
-
-            let hn = b.norm2.apply(&x[i]);
-            let mut ff = b.ff1.forward_vec(&hn);
-            for z in ff.iter_mut() {
-                *z = lut_i8(*z, &b.gelu);
-            }
-            b.ff2.forward(&ff, &mut tmp);
-            b.add2.apply(&mut x[i], &tmp);
-        }
+    fn kv(b: &Block, src: &[i8]) -> Kv {
+        Kv { k: b.wk.forward_rows(src), v: b.wv.forward_rows(src) }
     }
 
-    fn local_encode(&self, bytes: &[u8]) -> Vec<Vec<i8>> {
+    /// Pre-norm transformer block on `x` (flat rows of width `b.d`).
+    /// `kv = None`: self-attention, optionally windowed. `Some`: cross-attention
+    /// onto precomputed keys/values.
+    fn block(&self, b: &Block, x: &mut [i8], kv: Option<&Kv>, window: Option<usize>) {
+        let (d, h) = (b.d, b.n_heads);
+        let dh = d / h;
+        let xn = b.norm1.rows(x);
+        let q = b.wq.forward_rows(&xn);
+        let own;
+        let kv = match kv {
+            Some(kv) => kv,
+            None => {
+                own = Self::kv(b, &xn);
+                &own
+            }
+        };
+        let n_kv = kv.k.len() / d;
+        let span = window.map(|w| 2 * w + 1).unwrap_or(n_kv).min(n_kv.max(1));
+        let mut attn = vec![0i8; x.len()];
+        par::for_rows(&mut attn, d, span * d * 2, |first, chunk| {
+            let mut logits: Vec<i64> = Vec::with_capacity(span);
+            let mut probs: Vec<u32> = Vec::with_capacity(span);
+            let mut acc = vec![0i32; dh];
+            for (r, arow) in chunk.chunks_exact_mut(d).enumerate() {
+                let i = first + r;
+                let (lo, hi) = match window {
+                    Some(w) if n_kv > 0 => (i.saturating_sub(w), (i + w + 1).min(n_kv)),
+                    _ => (0, n_kv),
+                };
+                if lo >= hi {
+                    continue;
+                }
+                let qi = &q[i * d..(i + 1) * d];
+                for head in 0..h {
+                    let hs = head * dh..(head + 1) * dh;
+                    logits.clear();
+                    for j in lo..hi {
+                        let s = dot_i8(&qi[hs.clone()], &kv.k[j * d + hs.start..j * d + hs.end]) as i64;
+                        logits.push(requant_wide(s, b.score_mult, b.score_shift));
+                    }
+                    probs.resize(logits.len(), 0);
+                    softmax(&logits, &self.exp_lut, &mut probs);
+                    // sum_j p_j <= 2^15 and |v| <= 127, so |acc| < 2^22: i32 is exact.
+                    acc.iter_mut().for_each(|a| *a = 0);
+                    for (t, j) in (lo..hi).enumerate() {
+                        let p = probs[t] as i32;
+                        let vrow = &kv.v[j * d + hs.start..j * d + hs.end];
+                        for (a, &v) in acc.iter_mut().zip(vrow) {
+                            *a += p * v as i32;
+                        }
+                    }
+                    for (o, &a) in arow[hs].iter_mut().zip(&acc) {
+                        *o = requant(a as i64, b.out_mult, b.out_shift);
+                    }
+                }
+            }
+        });
+        let o = b.wo.forward_rows(&attn);
+        b.add1.apply(x, &o);
+        let hn = b.norm2.rows(x);
+        let mut ff = b.ff1.forward_rows(&hn);
+        for z in ff.iter_mut() {
+            *z = lut_i8(*z, &b.gelu);
+        }
+        let f2 = b.ff2.forward_rows(&ff);
+        b.add2.apply(x, &f2);
+    }
+
+    fn local_encode(&self, bytes: &[u8]) -> Vec<i8> {
         let mut x = self.embed(bytes);
         for b in &self.local {
             self.block(b, &mut x, None, Some(self.config.window));
@@ -462,88 +530,87 @@ impl Model {
         x
     }
 
-    fn pool_mean(rows: &[Vec<i8>], d: usize) -> Vec<i8> {
-        let n = rows.len().max(1) as i64;
-        (0..d)
-            .map(|c| clamp_i8(round_div(rows.iter().map(|r| r[c] as i64).sum(), n)))
-            .collect()
-    }
-
     pub fn encode_doc(&self, text: &[u8]) -> Result<DocState> {
         let c = &self.config;
         if text.len() > c.max_doc_bytes {
             return Err(Error::Input(format!(
-                "document is {} bytes; this model accepts at most {}",
+                "document is {} bytes; this model accepts at most {} per window",
                 text.len(),
                 c.max_doc_bytes
             )));
         }
         if text.is_empty() {
-            return Ok(DocState { bytes: vec![], patches: vec![] });
+            return Ok(DocState { n_bytes: 0, bytes: vec![], patches: vec![], n_patches: 0, field_kv: vec![] });
         }
-        let d = c.d_model;
+        let (d, dl) = (c.d_model, c.d_local);
         let x = self.local_encode(text);
         let starts = patch_starts(text, c.p_max);
-        let mut patches: Vec<Vec<i8>> = starts
-            .iter()
-            .enumerate()
-            .map(|(k, &s)| {
-                let e = starts.get(k + 1).copied().unwrap_or(text.len());
-                self.patch_in.forward_vec(&Self::pool_mean(&x[s..e], d))
-            })
-            .collect();
+        let mut pooled = Vec::with_capacity(starts.len() * dl);
+        for (k, &s) in starts.iter().enumerate() {
+            let e = starts.get(k + 1).copied().unwrap_or(text.len());
+            pooled.extend(pool_mean(&x[s * dl..e * dl], dl));
+        }
+        let mut patches = self.patch_in.forward_rows(&pooled);
         for b in &self.global {
             self.block(b, &mut patches, None, None);
         }
-        let patches: Vec<Vec<i8>> = patches.iter().map(|p| self.global_norm.apply(p)).collect();
-        let back: Vec<Vec<i8>> = patches.iter().map(|p| self.refine.forward_vec(p)).collect();
+        let patches = self.global_norm.rows(&patches);
+        let back = self.refine.forward_rows(&patches);
         let pidx = patch_index_of_bytes(&starts, text.len());
-        let bytes = x
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut r)| {
-                self.refine_add.apply(&mut r, &back[pidx[i] as usize]);
-                self.byte_norm.apply(&r)
-            })
-            .collect();
-        Ok(DocState { bytes, patches })
+        let mut r = x;
+        for (i, row) in r.chunks_exact_mut(dl).enumerate() {
+            let p = pidx[i] as usize;
+            self.refine_add.apply(row, &back[p * dl..(p + 1) * dl]);
+        }
+        let bytes = self.byte_norm.rows(&r);
+        let field_kv = self.field.iter().map(|b| Self::kv(b, &patches)).collect();
+        debug_assert_eq!(patches.len(), starts.len() * d);
+        Ok(DocState { n_bytes: text.len(), bytes, n_patches: starts.len(), patches, field_kv })
     }
 
     fn encode_text_pooled(&self, text: &[u8]) -> Vec<i8> {
         let t = &text[..text.len().min(self.config.max_query_bytes)];
-        Self::pool_mean(&self.local_encode(t), self.config.d_model)
+        pool_mean(&self.local_encode(t), self.config.d_local)
     }
 
     fn encode_field(&self, query: &[u8], doc: &DocState) -> Vec<i8> {
-        let f = self.field_in.forward_vec(&self.encode_text_pooled(query));
-        let mut fx = vec![f];
-        if !doc.patches.is_empty() {
-            for b in &self.field {
-                self.block(b, &mut fx, Some(&doc.patches), None);
+        let mut f = self.field_in.forward_vec(&self.encode_text_pooled(query));
+        if doc.n_patches > 0 {
+            for (b, kv) in self.field.iter().zip(&doc.field_kv) {
+                self.block(b, &mut f, Some(kv), None);
             }
         }
-        self.field_norm.apply(&fx[0])
+        self.field_norm.rows(&f)
     }
 
     fn null_logit(&self, f: &[i8]) -> i64 {
         requant_wide(dot_i8(&self.null_w, f) as i64 + self.null_bias, self.null_mult, self.null_shift)
     }
 
+    /// Start and end scores for every byte: `(start, end)`, each `n_bytes` long.
+    fn span_scores(&self, f: &[i8], doc: &DocState) -> (Vec<i64>, Vec<i64>) {
+        let mut qe = self.start_q.forward_vec(f);
+        qe.extend(self.end_q.forward_vec(f));
+        let n = doc.n_bytes;
+        let mut acc = vec![0i32; 2 * n];
+        // Rows of `doc.bytes` act as the "weights": out[r][i] = <q_r, byte_i>.
+        par::matmul(&doc.bytes, self.config.d_local, &qe, &mut acc);
+        let start = acc[..n].iter().map(|&v| v as i64).collect();
+        let end = acc[n..].iter().map(|&v| v as i64).collect();
+        (start, end)
+    }
+
     /// Best span by `start_s + end_e`, `s <= e < s + max_span`.
-    /// Ties: smallest `e`, then smallest `s`.
+    /// Ties: smallest `e`, then smallest `s`. Returns `[s, e)` and its logit.
     fn best_span(&self, f: &[i8], doc: &DocState) -> Option<(usize, usize, i64)> {
-        let n = doc.bytes.len();
-        if n == 0 {
+        if doc.n_bytes == 0 {
             return None;
         }
-        let sq = self.start_q.forward_vec(f);
-        let eq = self.end_q.forward_vec(f);
-        let start: Vec<i64> = doc.bytes.iter().map(|b| dot_i8(&sq, b) as i64).collect();
-        let end: Vec<i64> = doc.bytes.iter().map(|b| dot_i8(&eq, b) as i64).collect();
+        let (start, end) = self.span_scores(f, doc);
         let l = self.config.max_span;
         let mut dq: std::collections::VecDeque<usize> = Default::default();
         let mut best: Option<(usize, usize, i64)> = None;
-        for e in 0..n {
+        for e in 0..doc.n_bytes {
             // Monotonic deque of start candidates in [e-l+1, e]; keeps the
             // earliest index among equal scores.
             while dq.back().is_some_and(|&j| start[j] < start[e]) {
@@ -565,62 +632,98 @@ impl Model {
     /// Debug trace of integer activations at each stage, for float-vs-integer
     /// comparison during export validation. Not part of the stable API.
     pub fn trace(&self, text: &[u8], query: &[u8]) -> serde_json::Value {
-        let emb = self.embed(text);
-        let local = self.local_encode(text);
+        let (d, dl) = (self.config.d_model, self.config.d_local);
+        let rows = |v: &[i8], w: usize| -> Vec<Vec<i8>> { v.chunks(w).map(|c| c.to_vec()).collect() };
         let doc = self.encode_doc(text).expect("trace input within limits");
         let pooled = self.encode_text_pooled(query);
-        let f_in = self.field_in.forward_vec(&pooled);
         let f = self.encode_field(query, &doc);
-        let sq = self.start_q.forward_vec(&f);
-        let start: Vec<i64> = doc.bytes.iter().map(|b| dot_i8(&sq, b) as i64).collect();
+        let (start, end) = self.span_scores(&f, &doc);
         serde_json::json!({
-            "emb": emb, "local": local, "patches": doc.patches, "bytes": doc.bytes,
-            "q_pooled": pooled, "field_in": f_in, "field": f, "start_q": sq, "start": start,
+            "emb": rows(&self.embed(text), dl), "local": rows(&self.local_encode(text), dl),
+            "patches": rows(&doc.patches, d), "bytes": rows(&doc.bytes, dl),
+            "q_pooled": pooled, "field": f, "start": start, "end": end,
             "null_logit": self.null_logit(&f),
         })
     }
 
-    pub fn predict_with_doc(&self, plan: &FieldPlan, doc: &DocState) -> Vec<Prediction> {
-        let mut cand_cache: HashMap<String, Vec<i8>> = HashMap::new();
-        plan.leaves
-            .iter()
-            .map(|leaf| {
-                let f = self.encode_field(leaf.query.as_bytes(), doc);
-                let null = self.null_logit(&f) + self.margins[margin_index(&leaf.kind)];
-                if leaf.kind.is_choice() {
-                    let cq = self.choice_q.forward_vec(&f);
-                    let mut best: Option<(usize, i64)> = None;
-                    for (k, (_, text)) in leaf.kind.candidates().iter().enumerate() {
-                        let cv = cand_cache
-                            .entry(text.clone())
-                            .or_insert_with(|| self.cand_in.forward_vec(&self.encode_text_pooled(text.as_bytes())));
-                        let score = requant_wide(dot_i8(&cq, cv) as i64, self.choice_mult, self.choice_shift);
-                        if best.is_none_or(|(_, b)| score > b) {
-                            best = Some((k, score));
-                        }
-                    }
-                    match best {
-                        Some((k, s)) if s > null => Prediction::Choice(k),
-                        _ => Prediction::Null,
-                    }
-                } else {
-                    match self.best_span(&f, doc) {
-                        Some((s, e, score)) if score > null => Prediction::Span { start: s, end: e },
-                        _ => Prediction::Null,
+    /// Per-leaf decision with the raw logits behind it (for calibration).
+    pub fn decide_with_doc(&self, plan: &FieldPlan, doc: &DocState) -> Vec<LeafDecision> {
+        // Encode each distinct choice candidate once.
+        let mut texts: Vec<String> = Vec::new();
+        for leaf in &plan.leaves {
+            for (_, t) in leaf.kind.candidates() {
+                if !texts.contains(&t) {
+                    texts.push(t);
+                }
+            }
+        }
+        let cand_vecs = par::map(texts.len(), 1 << 20, |i| self.cand_in.forward_vec(&self.encode_text_pooled(texts[i].as_bytes())));
+        let cands: HashMap<&str, &Vec<i8>> = texts.iter().map(String::as_str).zip(&cand_vecs).collect();
+
+        par::map(plan.leaves.len(), 1 << 20, |li| {
+            let leaf = &plan.leaves[li];
+            let f = self.encode_field(leaf.query.as_bytes(), doc);
+            let null = self.null_logit(&f);
+            let margin = self.margins[margin_index(&leaf.kind)];
+            if leaf.kind.is_choice() {
+                let cq = self.choice_q.forward_vec(&f);
+                let mut best: Option<(usize, i64)> = None;
+                for (k, (_, text)) in leaf.kind.candidates().iter().enumerate() {
+                    let score = requant_wide(dot_i8(&cq, cands[text.as_str()]) as i64, self.choice_mult, self.choice_shift);
+                    if best.is_none_or(|(_, b)| score > b) {
+                        best = Some((k, score));
                     }
                 }
-            })
-            .collect()
+                LeafDecision::from(best.map(|(k, s)| (Prediction::Choice(k), s)), null, margin)
+            } else {
+                let best = self.best_span(&f, doc).map(|(s, e, score)| (Prediction::Span { start: s, end: e }, score));
+                LeafDecision::from(best, null, margin)
+            }
+        })
+    }
+
+    pub fn predict_with_doc(&self, plan: &FieldPlan, doc: &DocState) -> Vec<Prediction> {
+        self.decide_with_doc(plan, doc).into_iter().map(|d| d.prediction).collect()
     }
 }
 
-impl Predictor for Model {
-    fn predict(&self, text: &[u8], plan: &FieldPlan) -> Result<Vec<Prediction>> {
-        let doc = self.encode_doc(text)?;
-        Ok(self.predict_with_doc(plan, &doc))
-    }
+/// Decision for one leaf plus the integer logits it was based on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LeafDecision {
+    #[serde(skip)]
+    pub prediction: Prediction,
+    /// The best non-null candidate, even if abstained.
+    #[serde(skip)]
+    pub candidate: Option<Prediction>,
+    pub best_logit: Option<i64>,
+    pub null_logit: i64,
+    pub margin: i64,
+}
 
-    fn fingerprint(&self) -> [u8; 32] {
+impl Default for LeafDecision {
+    fn default() -> Self {
+        LeafDecision { prediction: Prediction::Null, candidate: None, best_logit: None, null_logit: 0, margin: 0 }
+    }
+}
+
+impl LeafDecision {
+    /// Abstention rule (DESIGN.md §4.4): value only if `best > null + margin`.
+    fn from(best: Option<(Prediction, i64)>, null: i64, margin: i64) -> Self {
+        let (candidate, best_logit) = match best {
+            Some((p, s)) => (Some(p), Some(s)),
+            None => (None, None),
+        };
+        let prediction = match (&candidate, best_logit) {
+            (Some(p), Some(s)) if s > null + margin => p.clone(),
+            _ => Prediction::Null,
+        };
+        LeafDecision { prediction, candidate, best_logit, null_logit: null, margin }
+    }
+}
+
+impl Model {
+    /// SHA-256 of the model file.
+    pub fn fingerprint_bytes(&self) -> [u8; 32] {
         self.fingerprint
     }
 }

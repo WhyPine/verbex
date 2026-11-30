@@ -19,12 +19,14 @@ pub mod extractor;
 pub mod hash;
 pub mod model;
 pub mod normalize;
+pub mod par;
 pub mod patch;
 pub mod predict;
 pub mod qmath;
 pub mod schema;
 pub mod store;
 pub mod testing;
+pub mod window;
 
 pub use error::{Error, Result};
 pub use extractor::{Extraction, Extractor, ENGINE_VERSION};

@@ -54,6 +54,34 @@ pub fn snap_span(text: &[u8], start: usize, end: usize) -> Option<(usize, usize)
     Some((s, e))
 }
 
+/// True if `[s, e)` starts or ends inside an ASCII alphanumeric run, e.g. "7.99"
+/// taken from "9707.99". Such a span cannot be a faithful reading of a number
+/// or date, so typed leaves reject it (abstain) instead of emitting a wrong value.
+pub fn cuts_token(text: &[u8], s: usize, e: usize) -> bool {
+    let an = |b: u8| b.is_ascii_alphanumeric();
+    (s > 0 && an(text[s - 1]) && an(text[s])) || (e < text.len() && e > 0 && an(text[e - 1]) && an(text[e]))
+}
+
+/// Typed value of a span's text for this leaf (None if it does not parse).
+pub fn normalize_raw(leaf: &Leaf, raw: &str) -> Option<OutValue> {
+    match &leaf.kind {
+        LeafKind::String => Some(OutValue::Str(raw.to_string())),
+        LeafKind::Number => parse_number(raw, leaf.decimal, false).map(OutValue::Num),
+        LeafKind::Integer => parse_number(raw, leaf.decimal, true).map(OutValue::Num),
+        LeafKind::Date => parse_date(raw, leaf.dayfirst).map(OutValue::Str),
+        LeafKind::Boolean | LeafKind::Enum(_) => None,
+    }
+}
+
+/// The value the engine would emit for `pred` on `leaf`, as canonical JSON
+/// (`None` if it would be null). Used for calibration.
+pub fn emitted_value(leaf: &Leaf, pred: &Prediction, text: &[u8]) -> Option<String> {
+    match resolve_leaf(leaf, pred, text, &mut Vec::new()) {
+        LeafValue::Value(v, _) => Some(crate::canonical::to_canonical(&v)),
+        LeafValue::Null => None,
+    }
+}
+
 /// Resolved value of one leaf, before placement in the tree.
 enum LeafValue {
     Null,
@@ -82,15 +110,15 @@ fn resolve_leaf(leaf: &Leaf, pred: &Prediction, text: &[u8], warnings: &mut Vec<
                 warnings.push(format!("{}: empty or non-UTF-8 span {start}..{end}", leaf.path_str));
                 return LeafValue::Null;
             };
+            if matches!(leaf.kind, LeafKind::Number | LeafKind::Integer | LeafKind::Date) && cuts_token(text, s, e) {
+                warnings.push(format!(
+                    "{}: span {s}..{e} cuts through a number or word; set to null",
+                    leaf.path_str
+                ));
+                return LeafValue::Null;
+            }
             let raw = std::str::from_utf8(&text[s..e]).unwrap().to_string();
-            let value = match &leaf.kind {
-                LeafKind::String => Some(OutValue::Str(raw.clone())),
-                LeafKind::Number => parse_number(&raw, leaf.decimal, false).map(OutValue::Num),
-                LeafKind::Integer => parse_number(&raw, leaf.decimal, true).map(OutValue::Num),
-                LeafKind::Date => parse_date(&raw, leaf.dayfirst).map(OutValue::Str),
-                LeafKind::Boolean | LeafKind::Enum(_) => unreachable!(),
-            };
-            match value {
+            match normalize_raw(leaf, &raw) {
                 Some(v) => LeafValue::Value(v, Some((s, e, raw))),
                 None => {
                     warnings.push(format!(

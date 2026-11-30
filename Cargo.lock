@@ -341,7 +341,7 @@ checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
 
 [[package]]
 name = "verbex-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "verbex-core",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "verbex-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "verbex-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pyo3",
  "serde_json",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "verbex-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "verbex-core",
  "wasm-bindgen",

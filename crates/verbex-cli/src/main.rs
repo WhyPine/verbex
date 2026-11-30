@@ -65,6 +65,28 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let plan = verbex_core::schema::compile_str(&schema).map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&verbex_core::schema::plan_json(&plan)).unwrap());
         }
+        "bench" => {
+            // verbex bench [--config base] [--bytes 4000] [--fields 10]
+            let c = load_config(arg(&args, "--config"))?;
+            let n: usize = arg(&args, "--bytes").and_then(|s| s.parse().ok()).unwrap_or(4000);
+            let fields: usize = arg(&args, "--fields").and_then(|s| s.parse().ok()).unwrap_or(10);
+            let t0 = std::time::Instant::now();
+            let ex = Extractor::from_bytes(&testing::random_model_bytes(&c, 0)).map_err(|e| e.to_string())?;
+            eprintln!("model load: {:.2?}", t0.elapsed());
+            let base = "Invoice 4471 from ACME Corp, total due $1,234.50 by 2024-03-12. ";
+            let text: String = base.repeat(n / base.len() + 1)[..n].to_string();
+            let props: serde_json::Map<String, serde_json::Value> = (0..fields)
+                .map(|i| (format!("field_{i}"), serde_json::json!({"type": "string"})))
+                .collect();
+            let schema = serde_json::json!({"type": "object", "properties": props});
+            let t1 = std::time::Instant::now();
+            let out = ex.extract_value(&text, &schema).map_err(|e| e.to_string())?;
+            let dt = t1.elapsed();
+            println!(
+                "{} bytes, {} fields: {:.2?} ({:.0} bytes/s) hash {}",
+                n, fields, dt, n as f64 / dt.as_secs_f64(), &out.output_hash[..12]
+            );
+        }
         "random-model" => {
             let out = arg(&args, "--out").ok_or("--out is required")?;
             let c = load_config(arg(&args, "--config").or(Some("tiny".into())))?;
