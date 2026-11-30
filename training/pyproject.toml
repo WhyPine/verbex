@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verbex-train"
+version = "0.1.0"
+description = "Training, quantization-aware fine-tuning and export for verbex models"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["torch>=2.2", "numpy>=1.26"]
+# Also requires the `verbex` wheel (crates/verbex-py): schema compilation and
+# evaluation go through the shipped engine so training never drifts from it.
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["verbex_train*"]

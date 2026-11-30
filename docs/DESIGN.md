@@ -1,0 +1,230 @@
+# Verbex: design
+
+**Status:** draft v0.1 (2026-11-29). This scaffold implements the inference engine, the schema compiler, output assembly, and the training/export skeleton. No model has been trained yet.
+
+Verbex is a small model, plus an engine around it, that does exactly one thing: it turns unstructured text into JSON that matches a schema you give it. It cannot chat or write prose. It also cannot output a text value that does not appear in the input.
+
+```text
+extract(text, schema) -> { data, provenance, warnings, output_hash }
+```
+
+The same API exists in Rust, Python, JavaScript/WASM and a CLI, and every binding runs the same Rust core.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals (each one can be tested)
+
+| ID | Guarantee | How it is enforced |
+|----|-----------|--------------------|
+| G1 | **Never invents a text value.** Every non-null string, number or date is the exact byte span of the input it was read from (numbers and dates are then converted by fixed code). | The model's output space for these fields contains nothing except `null` and byte ranges (start, end) into the input. The model has no way to write characters, so there is nothing it could invent. |
+| G2 | **Always schema-valid.** | The JSON is assembled by code from a compiled plan of the schema. The model never writes JSON syntax. |
+| G3 | **One output per input, on every platform.** For the same model file, schema and input, the output bytes are identical on x86-64, AArch64 and wasm32. | Inference uses integer arithmetic only. Integer addition is associative, so SIMD width, thread count and summation order cannot change a result. The engine never evaluates a floating-point function; every non-linear function is a lookup table stored in the model file. A CI matrix compares output hashes across platforms. |
+| G4 | **Abstains rather than guesses.** | Every field can be null, and `required` in the schema never forces a value. A field is filled only when the best span's score beats the null score by a margin that was calibrated in advance. |
+| G5 | **Plug and play.** | A single `extract(text, schema)` call. The schema can be JSON Schema (draft 2020-12 subset), Pydantic or Zod. It ships as a `pip` wheel, an `npm` package, a crate, a C ABI and a single static CLI binary. |
+| G6 | **Runs anywhere.** | The target is about 100–300M parameters with int8 weights (about 100–300 MB), CPU only, no GPU and no Python needed at inference. |
+
+### Non-goals
+
+- **Inferring values that are not written in the text** (computed totals, summaries, sentiment as prose). Fields like these must be either a classification over an enum or derived by the caller's own code from extracted fields. This limit is what buys G1.
+- **Chat, instructions or prompts.** The schema's `description` strings are the only steering the model gets.
+- **Matching frontier LLMs on hard inference-heavy extraction.** The research bet is to match or beat models of the same size on extractive fields while giving guarantees that no generative model can give.
+
+---
+
+## 2. Why bytes, and why not take Byte Latent Transformer off the shelf
+
+Byte Latent Transformer (BLT, Meta FAIR, arXiv 2412.09871) showed that a model working directly on bytes, which groups them into patches and runs a large "latent" transformer over the patches, can match a tokenizer-based model when compute is held equal. It is also much better at character-level tasks and much more robust to noise. Those are exactly the failure modes of extraction: numbers, IDs and OCR noise. Verbex takes BLT's architecture ideas but not its weights or its generation loop:
+
+| BLT as released | Verbex |
+|---|---|
+| 1B/7B weights, gated, reported as CC-BY-NC-4.0 | New weights trained by us, under a permissive license |
+| Generates free-form bytes autoregressively | Points at byte spans (and picks enum options); never generates |
+| Entropy-based patching: a float entropy compared to a threshold | **Deterministic rule-based patching** (§4.2). A float threshold can flip on different hardware and change every patch after it, which breaks G3. |
+| Float inference in PyTorch | Integer-only Rust engine |
+
+Learned dynamic chunking (H-Net, arXiv 2507.07955; follow-ups) is the obvious research extension. It is in scope only if the chunker itself runs in integer arithmetic, with a hysteresis margin so that near-threshold decisions are stable (§9).
+
+---
+
+## 3. System overview
+
+```text
+            schema (JSON Schema / Pydantic / Zod)
+                         │  compile (schema.rs)
+                         ▼
+               FieldPlan: list of leaf queries
+     e.g. "invoice.line_items[1].unit_price : Price per unit : number"
+                         │
+ text bytes ─► patch.rs ─► model.rs (integer forward pass) ─► per-leaf prediction
+                                                    Null | Span(s,e) | Choice(k)
+                         │
+                         ▼
+     assemble.rs: snap spans to UTF-8 boundaries, normalize (normalize.rs),
+                  build nested JSON, attach byte-offset provenance
+                         │
+                         ▼
+     canonical.rs: canonical JSON bytes + SHA-256  ──► Extraction
+```
+
+`Predictor` is a trait, so assembly, normalization and canonicalization are tested apart from the neural network. Training labels go through the same code, so evaluation always measures the shipped behaviour.
+
+---
+
+## 4. Model
+
+### 4.1 Inputs
+
+- **Document:** the raw UTF-8 bytes, with no tokenizer and no Unicode normalization. Text is not altered, so byte offsets stay true to the input.
+- **Leaf queries:** each leaf of the compiled schema becomes a byte string of the form `path : description : kind`. Array slots carry their index in the path, `items[0]`, `items[1]` and so on, and slot *i* is trained to mean "the *i*-th matching record, in document order."
+- **Choice candidates** (for enums and booleans): each option's text, for example `"paid"` or `"true"`. They are encoded by the same byte encoder, so enums can be defined at inference time.
+
+### 4.2 Deterministic patching (`patch.rs`, mirrored in `training/verbex_train/patching.py`)
+
+Each byte belongs to one class: `space` (`\t \n \v \f \r` and space), `word` (ASCII letters and digits, plus every byte ≥ 0x80 so that UTF-8 sequences stay inside words), or `punct` (everything else). A new patch starts at byte *i* when:
+
+1. *i* = 0, or
+2. the current patch already has `P_MAX` bytes (default 8), or
+3. byte *i* is `punct`, or
+4. byte *i* is `word` and byte *i−1* is not `word`.
+
+Trailing spaces therefore attach to the patch before them, each punctuation byte starts a new patch, and long words are split every 8 bytes. On English text this gives about 4–5 bytes per patch, close to BPE and to BLT/H-Net compression. The Rust and Python implementations are tested against shared vectors (`tests/vectors/patching.json`).
+
+### 4.3 Architecture (v0 target configuration)
+
+| Component | What it does | v0 size |
+|---|---|---|
+| Byte embedding | `E_byte[b] + Σ_{n=3..5} E_hash_n[FNV1a32(b_{i-n+1..i}) mod B]`, the hashed n-gram embeddings from BLT | d=512, B=65,536 per n |
+| Local encoder | Transformer over bytes with **windowed** bidirectional attention (±W bytes), so cost grows linearly with document length | 2 layers, W=64 |
+| Patch pooling | Mean of the byte states in each patch (rounding integer division) | — |
+| Global encoder | Full bidirectional self-attention over patches | 12 layers, d=512, 8 heads |
+| Byte refine | `byte' = byte + Proj(patch_state[patch_of(byte)])` | — |
+| Field encoder | Query bytes go through the shared local encoder and are mean-pooled into one field vector. Then `L_f` cross-attention layers run, where the field attends to the patch states. | 4 layers |
+| Span head | `start_i = ⟨W_s f, byte'_i⟩`, `end_i = ⟨W_e f, byte'_i⟩`; the best (s, e) is chosen with s ≤ e < s + L_max | L_max = 256 |
+| Choice head | `score_k = ⟨W_c f, pool(candidate_k)⟩` | — |
+| Null head | `null = ⟨w_n, f⟩ + b_n` | — |
+
+About 100M parameters in the transformer, plus about 100M in the hash-embedding tables (int8, about 200 MB on disk). The hash tables can be shrunk or pruned for edge targets.
+
+**Fields are independent.** Fields do not attend to each other, so adding, removing or reordering fields in a schema never changes the value of any other field. That property is useful in its own right for plug-and-play use, and it is tested.
+
+### 4.4 Decoding rules (all integer; ties broken toward the smallest index)
+
+- **Span:** maximize `start_s + end_e` over s ≤ e < s + L_max. Ties go to the smallest e, then the smallest s. A monotonic-deque scan makes this O(n) per field.
+- **Choice:** maximize `score_k`. Ties go to the smallest k.
+- **Abstain:** the result is null if `null_logit + margin ≥ best_logit`. The margin is calibrated per kind (string, number, date, choice) on held-out data, to a target precision, and stored in the model file.
+- **Array slot:** present if any leaf in the slot is non-null. Present slots are emitted in slot order.
+
+---
+
+## 5. Integer-only inference (G3)
+
+The engine (`qmath.rs`, `model.rs`) contains no floating-point arithmetic. This is enforced with `#![deny(clippy::float_arithmetic)]` on those modules. The exporter (Python) does all the float work once: it computes scales, multipliers and lookup tables and bakes them into the model file.
+
+| Operation | Integer definition |
+|---|---|
+| Linear | int8 weights (symmetric, per output channel), int8 activations (static per-tensor scale), i32 accumulation, i32 bias. Requantization: `y = clamp(rshift_round(acc · M_c, S_c), −127, 127)` with i64 intermediates. |
+| `rshift_round(x, s)` | Rounds half away from zero: `x ≥ 0 ? (x + 2^{s−1}) >> s : −((−x + 2^{s−1}) >> s)`. |
+| RMSNorm | `ss = Σ x²` (i64); `r = isqrt(ss · 2^16 / d)` (exact integer square root); `y_i = rshift_round(x_i · G_i · ⌊2^30 / r⌋, S)`. The input scale cancels, so one static output scale is enough. |
+| Softmax | Requantize the scores into a fixed-point logit domain, subtract the maximum, clamp to [−255, 0], read `exp` from a 256-entry u32 lookup table (stored in the model), then `p_j = ⌊e_j · 2^15 / Σe⌋`. |
+| GELU | 256-entry int8 → int8 lookup table, one per FFN (stored in the model). |
+| Residual add | Each operand is requantized to the output scale (`M_a, S_a`, `M_b, S_b`), then the two are added and clamped. |
+
+Because each of these is a pure function of integers, the engine can be implemented in any language and with any SIMD and still give identical bytes. The research claim, cross-platform bit-exactness, is checked by `tests/determinism.rs`, which runs a fixed random model on a fixed corpus and compares output hashes. The CI matrix runs it on linux-x86_64, windows-x86_64, macos-arm64, linux-aarch64 and wasm32-wasip1.
+
+Precedent: I-BERT (Kim et al., 2021) showed that integer-only BERT inference costs little accuracy, and integer-only LLM engines (arXiv 2611.13730, 2603.24904) have shown matching hashes across ARM and x86. As far as we know, Verbex would be the first system to combine this with tokenizer-free input and a pointer-only output space.
+
+---
+
+## 6. Output assembly
+
+1. **UTF-8 snapping:** a span that starts or ends inside a multi-byte character is widened to the nearest character boundaries. A span that is still invalid UTF-8 becomes null, with a warning.
+2. **Normalization** (`normalize.rs`) is fixed code, never the model:
+   - `number` / `integer`: currency symbols, spaces and thousands separators are stripped. Only a short marker of up to 4 characters with no spaces (`$`, `EUR`, `kg`, `%`) may surround the number. A span with real text around a number is rejected, so a sloppy span cannot pass as a clean value. The decimal separator is decided by fixed rules, or set per field with `x-verbex-decimal`. The number is emitted as an **exact decimal JSON number token**, never routed through a float.
+   - `string` with `format: date`: the value goes to ISO 8601 `YYYY-MM-DD` using a fixed set of patterns. Day-first or month-first is a per-field option (`x-verbex-dayfirst`) and defaults to month-first.
+   - Anything that cannot be parsed becomes null, plus a warning. The raw span is kept in `provenance`.
+3. **Provenance:** for every non-null leaf, `{ "start": byte, "end": byte, "text": "..." }`.
+4. **Canonical serialization:** keys are sorted by UTF-16 code units (RFC 8785/JCS), with no insignificant whitespace. Numbers are emitted as exact decimals from the source; this is the one documented difference from JCS. `output_hash = SHA-256(canonical(data))`. A separate `run_id = SHA-256(model_hash ‖ engine_version ‖ canonical(schema) ‖ text)` can key a result cache, which gives the strongest practical form of "one output per input" even across engine upgrades.
+
+---
+
+## 7. Supported schema subset (`schema.rs`)
+
+Supported:
+- `type`: object, string, number, integer, boolean, array, and `["T","null"]`
+- `properties`, `items`, `enum`, `format: date`, `description`, `title`
+- `anyOf`/`oneOf` containing one non-null type plus `null` (the shape Pydantic emits for `Optional`)
+- local `$ref` into `$defs` or `definitions`
+- `x-verbex-max-items` or `maxItems` (number of array slots; default 8, maximum 64), `x-verbex-decimal`, `x-verbex-dayfirst`
+- `additionalProperties: true/false`, and annotations (`default`, `examples`, `$schema`, `$id`, `$comment`, `readOnly`, `writeOnly`, `deprecated`)
+
+Accepted but not enforced, each with a compile-time warning: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`, `uniqueItems`. These are common in Pydantic output, so rejecting them would break plug-and-play. Enforcing them after normalization is on the roadmap.
+
+Ignored on purpose: `required`. Every field can be null (G4). A required field that comes out null is reported in `warnings`, and is never filled in.
+
+Rejected loudly: everything else, including `patternProperties`, `additionalProperties: {schema}`, recursive `$ref`, tuples and `allOf`. Plug-and-play means failing at compile time, not silently giving a different meaning.
+
+Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
+
+---
+
+## 8. Training plan (`training/`)
+
+1. **Byte pretraining.** Train the local encoder plus the global encoder as a masked-span denoiser over bytes: FineWeb-Edu text plus synthetic OCR-noise variants plus forms, receipts and tables rendered to text. Encoder-only pretraining at about 100M parameters is cheap compared with LLM pretraining.
+2. **Extraction data by distillation.**
+   - A frontier LLM labels about 50–200k documents across varied schemas, and must quote the evidence for each value.
+   - Each label is aligned to a byte span with `align.py`. Exact match comes first, and the evidence quote is used to break ties between multiple occurrences. Labels that cannot be aligned are **dropped**, not fuzz-matched, so the model never learns to point at something that is not there.
+   - Include public sets: CORD, SROIE, FUNSD (converted), and CrossNER / Pile-NER as schemas over entity lists.
+   - **At least 30% of leaves are null on purpose.** Schemas are augmented with fields that are absent from the document. This is the PhantomFill fix: abstention is trained in, not prompted.
+   - Augment with schema paraphrases (renamed keys, rewritten descriptions, shuffled field order) and byte-level OCR noise.
+3. **Quantization-aware training.** Fake-quant int8 runs in the PyTorch model, and the training-time patching is the exact patching used at inference.
+4. **Export** (`export.py`) computes the scales, multipliers and lookup tables and writes the `.vbx` file.
+5. **Calibration.** The null margins are tuned per kind on held-out data using the **integer engine** through the Python binding, not the float model.
+
+---
+
+## 9. Evaluation (what the paper would report)
+
+| Metric | Definition |
+|---|---|
+| Field F1 (exact after normalization) | Standard metric, by field kind |
+| **Fabrication rate** | Non-null predictions on fields that are absent from the document. Verbex can still be wrong here, by pointing at the wrong span, but it cannot produce text that is not in the document. Report both. |
+| **Ungrounded value rate** | Fraction of values that are not substrings of the input. 0 by construction for Verbex; measured for the baselines. |
+| **Cross-platform hash agreement** | % of (doc, schema) pairs with identical `output_hash` across 5 platforms. The claim is 100%. |
+| Robustness | Drop in F1 under OCR noise (Tesseract-style corruption, as in arXiv 2609.17538) |
+| Cost | Parameters, MB on disk, ms/doc on a 4-core x86 machine and on a Raspberry Pi 5 |
+
+**Benchmarks:** ExtractBench (LlamaIndex variant), CORD and SROIE (clean and OCR-noised), CrossNER (zero-shot), and a PhantomFill-style absent-field suite.
+**Baselines:** GLiNER2 (205M), NuExtract-2.0-2B with grammar-constrained decoding, ByT5-small span-extraction fine-tune, and a token-level Verbex ablation of the same size.
+
+**Research questions:**
+1. At ≤ 300M parameters, does byte-level input beat BPE input on extractive fields, especially numbers, IDs and noisy text?
+2. What accuracy does integer-only inference cost compared with the float model?
+3. Does deterministic patching lose accuracy compared with entropy or learned patching?
+4. How far does a pointer-only extractor fall behind generative 2B–4B extractors on all fields, and on extractive fields alone?
+
+---
+
+## 10. Known limitations and roadmap
+
+- **Long documents:** v0 limits input to `max_doc_bytes` (64 KiB by default) and returns an error beyond that. v0.2 adds deterministic windowing: fixed windows aligned to patch boundaries, the best logit per field across windows, and ties going to the earliest window.
+- **Values that need inference** are out of scope by design (see the non-goals).
+- **Tables and layout:** the input is text only. Use Docling, Marker or similar upstream to turn PDFs into text first. Layout tokens are a possible extension.
+- **Training compute and data licensing:** these are open questions for the project, not for the engine.
+
+---
+
+## 11. Repository map
+
+```text
+verbex/
+  docs/DESIGN.md            this document
+  crates/verbex-core/       integer engine, schema compiler, assembly (Rust, no float in engine)
+  crates/verbex-cli/        `verbex extract` single binary
+  crates/verbex-py/         Python binding (PyO3/maturin) -> `pip install verbex`
+  crates/verbex-wasm/       JS/WASM binding (wasm-bindgen) -> `npm install verbex`
+  training/                 PyTorch model (QAT), data alignment, exporter
+  tests/vectors/            shared Rust<->Python parity vectors
+  .github/workflows/        cross-platform determinism matrix
+```

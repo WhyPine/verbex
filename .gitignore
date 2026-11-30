@@ -1,0 +1,9 @@
+/target
+/.venv
+__pycache__/
+*.egg-info/
+*.vbx
+*.pyd
+*.so
+pkg/
+*.pdb

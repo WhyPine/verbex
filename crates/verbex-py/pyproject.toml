@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "verbex"
+description = "Deterministic, hallucination-free text-to-JSON extraction"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: 3"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+pydantic = ["pydantic>=2"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "verbex._verbex"
+features = ["pyo3/extension-module"]

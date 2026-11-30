@@ -1,0 +1,16 @@
+[package]
+name = "verbex-cli"
+description = "verbex command-line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "verbex"
+path = "src/main.rs"
+
+[dependencies]
+verbex-core = { path = "../verbex-core" }
+serde_json.workspace = true

@@ -1,0 +1,206 @@
+"""Training loop (single document per forward; leaves batched).
+
+    python -m verbex_train.train --toy --config tiny --steps 1500 --out toy.vbx
+
+`--toy` trains on synthetic customer notes, a pipeline smoke test that the
+float model learns, exports to integer, and the Rust engine reproduces it.
+Real training passes `--data train.jsonl` (see data.py for the record format).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from decimal import Decimal, InvalidOperation
+
+import torch
+import torch.nn.functional as F
+
+from .data import TOY_SCHEMA, Encoded, encode_batch, encode_example, toy_example
+from .export import export
+from .model import Config, VerbexModel
+
+
+def forward_logits(model: VerbexModel, e: Encoded, dev):
+    bytes_, patches = model.encode_doc(e.ids.to(dev), e.ngrams.to(dev), e.patch_idx.to(dev), e.n_patches)
+    f = model.encode_fields(e.q_ids.to(dev), e.q_ngrams.to(dev), e.q_mask.to(dev), patches)
+    null = model.null_logit(f)
+    out = {"null": null, "span": None, "choice": None}
+    if e.span_leaves:
+        idx = torch.tensor(e.span_leaves, device=dev)
+        out["span"] = (idx, *model.span_scores(f[idx], bytes_))
+    if e.choice_leaves:
+        ci, cn, cm = encode_batch(e.cand_texts, model.c)
+        cands = model.encode_candidates(ci.to(dev), cn.to(dev), cm.to(dev))
+        out["choice"] = [model.choice_scores(f[i : i + 1], cands[torch.tensor(cids, device=dev)][None])[0]
+                         for i, cids in zip(e.choice_leaves, e.choice_cands)]
+    return out
+
+
+def loss_fn(model: VerbexModel, e: Encoded, dev) -> torch.Tensor:
+    o = forward_logits(model, e, dev)
+    null, losses = o["null"], []
+    if o["span"] is not None:
+        idx, st, en = o["span"]
+        n = null[idx]
+        # Joint normalizer over {null} U {(s, e)} with the factorized score start_s + end_e.
+        lz = torch.logsumexp(torch.stack([n, torch.logsumexp(st, -1) + torch.logsumexp(en, -1)], -1), -1)
+        tgt = torch.stack([n[j] if t is None else st[j, t[0]] + en[j, t[1]] for j, t in enumerate(e.span_targets)])
+        losses.append(lz - tgt)
+    if o["choice"] is not None:
+        for i, scores, t in zip(e.choice_leaves, o["choice"], e.choice_targets):
+            logits = torch.cat([null[i : i + 1], scores])
+            losses.append(F.cross_entropy(logits[None], torch.tensor([t], device=dev))[None])
+    return torch.cat(losses).mean()
+
+
+@torch.no_grad()
+def float_predict(model: VerbexModel, e: Encoded, dev) -> list:
+    """Float-model decode with the engine's rules (for float-vs-integer comparison)."""
+    o = forward_logits(model, e, dev)
+    preds: list = [None] * len(e.leaves)
+    if o["span"] is not None:
+        idx, st, en = o["span"]
+        L = model.c.max_span
+        T = st.shape[1]
+        s_idx = torch.arange(T, device=dev)
+        valid = (s_idx[None, :] <= s_idx[:, None]) & (s_idx[:, None] - s_idx[None, :] < L)  # [e, s]
+        for j, leaf in enumerate(idx.tolist()):
+            sc = (en[j][:, None] + st[j][None, :]).masked_fill(~valid, float("-inf"))
+            best = int(sc.argmax())
+            ee, ss = divmod(best, T)
+            if sc.flatten()[best] > o["null"][leaf]:
+                preds[leaf] = ("span", ss, ee + 1)
+    if o["choice"] is not None:
+        for i, scores in zip(e.choice_leaves, o["choice"]):
+            k = int(scores.argmax())
+            if scores[k] > o["null"][i]:
+                preds[i] = ("choice", k)
+    return preds
+
+
+def _num(s):
+    try:
+        return Decimal(str(s))
+    except (InvalidOperation, TypeError):
+        return None
+
+
+def evaluate_engine(model_bytes: bytes, records: list[dict]) -> dict:
+    """Field accuracy of the *integer engine* (what ships), plus fabrication rate."""
+    import verbex
+
+    ex = verbex.Extractor(model_bytes)
+    correct = total = fabricated = absent = 0
+    for rec in records:
+        data = ex.extract(rec["text"], rec["schema"]).data
+        tb = rec["text"].encode()
+        for key, lab in rec["labels"].items():
+            total += 1
+            got = data.get(key)
+            if lab is None:
+                absent += 1
+                fabricated += got is not None
+                correct += got is None
+            elif "choice" in lab:
+                correct += got == lab["choice"]
+            else:
+                want = tb[lab["span"][0] : lab["span"][1]].decode()
+                kind = rec["schema"]["properties"][key].get("type")
+                correct += (_num(got) == _num(want)) if kind == "number" else (got == want)
+    return {"field_acc": correct / max(total, 1), "fabrication_rate": fabricated / max(absent, 1), "fields": total}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="tiny", help="tiny | base | path to JSON")
+    ap.add_argument("--data", help="training JSONL")
+    ap.add_argument("--toy", action="store_true", help="train on synthetic toy data")
+    ap.add_argument("--steps", type=int, default=1500)
+    ap.add_argument("--accum", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--qat-from", type=float, default=0.6, help="fraction of steps before QAT starts")
+    ap.add_argument("--out", default="model.vbx")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--eval", type=int, default=200)
+    ap.add_argument("--min-agreement", type=float, default=0.95,
+                    help="fail if the integer engine disagrees with the float model more often than this")
+    args = ap.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    if args.config == "tiny":
+        c = Config.tiny()
+    elif args.config == "base":
+        c = Config()
+    else:
+        c = Config(**json.load(open(args.config)))
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = VerbexModel(c).to(dev)
+
+    if args.toy:
+        sample = lambda: toy_example(rng)  # noqa: E731
+        held_rng = random.Random(10_000 + args.seed)
+        held = [toy_example(held_rng) for _ in range(args.eval)]
+    else:
+        recs = [json.loads(l) for l in open(args.data, encoding="utf-8") if l.strip()]
+        rng.shuffle(recs)
+        held, train = recs[: args.eval], recs[args.eval :]
+        sample = lambda: rng.choice(train)  # noqa: E731
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.1)
+    qat_step = int(args.steps * args.qat_from)
+    t0 = time.time()
+    model.train()
+    for step in range(args.steps):
+        if step == qat_step:
+            model.set_qat(True)
+            print(f"step {step}: quantization-aware training on")
+        opt.zero_grad()
+        total = 0.0
+        for _ in range(args.accum):
+            loss = loss_fn(model, encode_example(sample(), c), dev) / args.accum
+            loss.backward()
+            total += float(loss)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step % 100 == 0 or step == args.steps - 1:
+            print(f"step {step:5d}  loss {total:.4f}  {time.time() - t0:.0f}s", flush=True)
+
+    model.eval()
+    torch.save({"config": c.to_dict(), "state": model.state_dict(), "qat": model.qat}, args.out + ".pt")
+    data = export(model, args.out, meta={"trained_on": "toy" if args.toy else args.data, "steps": args.steps})
+    print(f"exported {args.out} ({len(data) / 1e6:.2f} MB)")
+
+    # Float vs integer agreement and engine accuracy on held-out data.
+    agree = n = 0
+    import verbex
+
+    ex = verbex.Extractor(data)
+    for rec in held:
+        e = encode_example(rec, c)
+        fp = float_predict(model, e, dev)
+        out = ex.extract(rec["text"], rec["schema"])
+        by_path = {p.path: (p.start, p.end) for p in out.provenance}
+        for leaf, pred in zip(e.leaves, fp):
+            n += 1
+            got = out.data.get(leaf["path"])
+            if pred is None:
+                agree += got is None
+            elif pred[0] == "span":
+                agree += by_path.get(leaf["path"]) == (pred[1], pred[2])
+            else:
+                agree += got == leaf["candidates"][pred[1]]["value"]
+    rate = agree / max(n, 1)
+    print(f"float-vs-integer decision agreement: {rate:.3f} over {n} fields")
+    print("integer engine on held-out:", evaluate_engine(data, held))
+    if rate < args.min_agreement:
+        raise SystemExit(f"export check failed: agreement {rate:.3f} < {args.min_agreement}")
+
+
+if __name__ == "__main__":
+    main()

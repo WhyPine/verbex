@@ -1,0 +1,17 @@
+[package]
+name = "verbex-py"
+description = "Python bindings for verbex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_verbex"
+crate-type = ["cdylib"]
+
+[dependencies]
+verbex-core = { path = "../verbex-core" }
+serde_json.workspace = true
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }

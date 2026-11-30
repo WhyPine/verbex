@@ -1,0 +1,3 @@
+# Byte-identical fixtures and sources on every OS (determinism project).
+* text=auto eol=lf
+*.vbx binary
