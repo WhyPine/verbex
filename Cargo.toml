@@ -14,7 +14,7 @@ default-members = ["crates/verbex-core", "crates/verbex-cli"]
 version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/your-org/verbex"
+repository = "https://github.com/WhyPine/verbex"
 rust-version = "1.82"
 
 [workspace.dependencies]
