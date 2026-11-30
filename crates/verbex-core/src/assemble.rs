@@ -119,6 +119,19 @@ fn resolve_leaf(leaf: &Leaf, pred: &Prediction, text: &[u8], warnings: &mut Vec<
             }
             let raw = std::str::from_utf8(&text[s..e]).unwrap().to_string();
             match normalize_raw(leaf, &raw) {
+                Some(v) if !leaf.constraints.is_empty() => {
+                    let text = match &v {
+                        OutValue::Num(n) | OutValue::Str(n) => n.as_str(),
+                        _ => "",
+                    };
+                    match leaf.constraints.violation(&leaf.kind, text) {
+                        None => LeafValue::Value(v, Some((s, e, raw))),
+                        Some(kw) => {
+                            warnings.push(format!("{}: value {:?} violates '{kw}'; set to null", leaf.path_str, raw));
+                            LeafValue::Null
+                        }
+                    }
+                }
                 Some(v) => LeafValue::Value(v, Some((s, e, raw))),
                 None => {
                     warnings.push(format!(

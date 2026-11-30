@@ -1,0 +1,15 @@
+[package]
+name = "verbex-ffi"
+description = "C ABI for verbex (see include/verbex.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "verbex_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+verbex-core = { path = "../verbex-core" }

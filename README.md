@@ -42,12 +42,19 @@ const { data, provenance } = JSON.parse(ex.extract(text, JSON.stringify(schema))
 verbex extract --model verbex-base.vbx --schema invoice.schema.json --input doc.txt
 ```
 
+```c
+#include "verbex.h"   /* link with -lverbex_c (crates/verbex-ffi) */
+VerbexExtractor *ex = verbex_extractor_open("verbex-base.vbx", &err);
+char *json = verbex_extract(ex, (const uint8_t *)text, strlen(text), schema_json, &err);
+verbex_string_free(json);
+```
+
 ```rust
 let ex = verbex_core::Extractor::from_file("verbex-base.vbx")?;
 let out = ex.extract(text, schema_json)?;
 ```
 
-Schemas can be JSON Schema (a documented subset), Pydantic v2 models, or Zod (via `zod-to-json-schema`). Anything the schema compiler doesn't support is rejected with an error instead of being silently reinterpreted.
+Schemas can be JSON Schema (a documented subset), Pydantic v2 models, or Zod (via `zod-to-json-schema`). Anything the schema compiler doesn't support is rejected with an error instead of being silently reinterpreted. `minimum`/`maximum` and `minLength`/`maxLength` are enforced exactly: a violating value becomes `null`, with a warning.
 
 ## Performance
 
@@ -61,6 +68,7 @@ At base size (random weights, 16-thread x86-64), a 1 KB document with 10 fields 
 | `crates/verbex-cli` | `verbex` binary: `extract`, `plan`, `spec`, `bench`, `random-model`, `hash-suite` |
 | `crates/verbex-py` | Python wheel (PyO3 + maturin) |
 | `crates/verbex-wasm` | npm package (wasm-bindgen) |
+| `crates/verbex-ffi` | C ABI and header (`verbex.h`, library `verbex_c`) for any language with a C FFI |
 | `training/` | PyTorch twin of the engine with quantization-aware training, label alignment, exporter to `.vbx` |
 | `tests/` | Shared Rust↔Python vectors and the determinism suite |
 

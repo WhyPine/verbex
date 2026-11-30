@@ -123,6 +123,8 @@ def main(argv=None):
     ap.add_argument("--config", default="tiny", help="tiny | base | path to JSON")
     ap.add_argument("--data", help="training JSONL")
     ap.add_argument("--toy", action="store_true", help="train on synthetic toy data")
+    ap.add_argument("--random-frac", type=float, default=0.0,
+                    help="with --synth: fraction of training documents over randomly invented schemas")
     ap.add_argument("--synth", action="store_true",
                     help="train on the multi-domain generator (synth.py); evaluate in-domain and on the held-out 'job' domain")
     ap.add_argument("--steps", type=int, default=1500)
@@ -150,9 +152,9 @@ def main(argv=None):
     model = VerbexModel(c).to(dev)
 
     if args.synth:
-        from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, sampler
+        from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, mixed_sampler
 
-        sample = sampler(args.seed, TRAIN_DOMAINS)
+        sample = mixed_sampler(args.seed, TRAIN_DOMAINS, args.random_frac)
         held = dataset(args.eval, 10_000 + args.seed, TRAIN_DOMAINS)
     elif args.toy:
         sample = lambda: toy_example(rng)  # noqa: E731

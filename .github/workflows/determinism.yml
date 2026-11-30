@@ -19,6 +19,13 @@ jobs:
       - run: cargo clippy -p verbex-core -- -D clippy::float_arithmetic
       - run: cargo test
       - run: cargo test --release --test determinism
+      - name: C ABI - compile and run the C example against verbex.h (Linux only)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo build --release -p verbex-ffi -p verbex-cli
+          ./target/release/verbex random-model --out tiny.vbx
+          cc -Wall -Werror crates/verbex-ffi/examples/demo.c -Icrates/verbex-ffi/include -Ltarget/release -lverbex_c -o demo
+          LD_LIBRARY_PATH=target/release ./demo tiny.vbx
       - name: 32-bit target (Linux only)
         if: matrix.os == 'ubuntu-latest'
         run: |

@@ -365,5 +365,167 @@ def sampler(seed: int, domains: list[str]):
 
 
 def dataset(n: int, seed: int, domains: list[str]) -> list[dict]:
-    s = sampler(seed, domains)
-    return [s() for _ in range(n)]
+    """`domains` may include "random" (invented schemas). The random-call order
+    matches `sampler`, so fixed-domain test sets are unchanged."""
+    r = random.Random(seed)
+    return [make_random_example(r) if d == "random" else make_example(r, d)
+            for d in (r.choice(domains) for _ in range(n))]
+
+
+# ---------------------------------------------------------------------------
+# Random-schema domains: an endless supply of invented schemas, so the model
+# must learn the general skill of matching a schema's words to the labels in
+# the text, rather than memorizing a few domains' keys.
+#
+# Every content word used by the held-out `job` domain is excluded from this
+# vocabulary, so transfer to `job` cannot come from memorized words.
+# ---------------------------------------------------------------------------
+JOB_WORDS = {
+    "based", "bound", "city", "company", "contract", "date", "employer", "employment", "experience", "full",
+    "fully", "hiring", "job", "location", "lower", "min", "minimum", "office", "ok", "only", "open", "part",
+    "pay", "position", "posted", "range", "remote", "role", "salary", "site", "time", "title", "type", "years",
+}
+_VOCAB_RAW = """
+account active address agent alarm album amount animal answer apple area arrival asset author badge balance
+band bank base basket batch battery berth bill block board boat bonus book border bottle box branch brand
+bridge budget building bus cabin cable camera campus card cargo case cash category cell center chair channel
+chapter charge check chef chip claim class client clinic cloud club coach code coffee color comment contact
+copy corner count country coupon course court cover credit crew cup customer cycle deadline deck delivery
+deposit depot design desk device diet discount distance dock doctor door dose draft driver duration edition
+energy engine entry equipment estimate event exit expense factory fee field file fleet flight floor folder
+fuel fund game garage gate grade grant guest guide hall height hotel hour house income index insurance item
+journey key kitchen label lake lane language layer lease lens level library license light limit line link
+list load loan lock lot machine manager market match meal meeting member menu meter model module month motor
+name network note number order owner package page panel parcel park partner pass patient payment period
+permit phone photo pick plan plant plate platform player plot point policy pool port post power premium price
+print priority process product profile project property quantity quota rack rate ratio reader reason receipt
+record region release rent repair report request reserve resource result review reward room route row rule
+sample scale schedule school score screen season seat sector seller sensor serial server service session
+share shelf shift ship shop signal size skill slot software source space speed sponsor staff stage station
+status step stock storage store street student studio style subject supplier supply table tank target task
+tax team term test theme ticket tier tire token tool topic total tour tower track trade trailer train
+transfer trip truck unit upgrade usage user value vehicle vendor venue version vessel visit volume voucher
+wallet warehouse warranty water weight width window yard zone
+initial final current primary secondary net gross daily monthly annual expected actual estimated
+"""
+VOCAB = sorted(w for w in set(_VOCAB_RAW.split()) if w not in JOB_WORDS)
+_KINDS = ["string"] * 4 + ["number"] * 3 + ["integer"] * 2 + ["date"] * 2 + ["enum"] * 2 + ["boolean"] * 2
+_BOOL_WORDS = [("yes", "no"), ("true", "false"), ("Y", "N"), ("YES", "NO")]
+
+
+def _field_words(r) -> list[str]:
+    return [r.choice(VOCAB) for _ in range(r.choice([1, 1, 2, 2, 3]))]
+
+
+def _render_label(r, words: list[str]) -> str:
+    style = r.randrange(5)
+    if style == 0:
+        return " ".join(words).title()
+    if style == 1:
+        return " ".join(words).upper()
+    if style == 2:
+        return " ".join(words)
+    if style == 3:
+        return " ".join([words[0].title()] + words[1:])
+    return "-".join(words).title()
+
+
+def _render_key(r, words: list[str]) -> str:
+    if r.random() < 0.3:
+        return words[0] + "".join(w.title() for w in words[1:])  # camelCase
+    return "_".join(words)
+
+
+def _random_value(r, kind: str) -> str:
+    if kind == "string":
+        pick = r.randrange(5)
+        if pick == 0:
+            return r.choice(VOCAB).title() + " " + r.choice(VOCAB).title()
+        if pick == 1:
+            return r_code(r, r.choice(VOCAB)[:3].upper())
+        if pick == 2:
+            return r_name(r)
+        if pick == 3:
+            return r.choice(COMPANY)
+        return r.choice(CITY)
+    if kind == "number":
+        pick = r.randrange(3)
+        if pick == 0:
+            return r_money(r, 0, 50000)
+        if pick == 1:
+            return f"{r.randint(0, 999)}.{r.randint(0, 99):02d}"
+        return f"{r.randint(1, 900)}.{r.randint(0, 9)} {r.choice(['kg', 'km', 'm', 'L', '%'])}"
+    if kind == "integer":
+        return str(r.randint(0, 99999) if r.random() < 0.3 else r.randint(0, 120))
+    return r_date(r)
+
+
+def make_random_example(r: random.Random) -> dict:
+    """One document over a freshly invented schema."""
+    style = r.choice(["form", "form", "prose", "compact"])
+    sep = _sep(r, style)
+    b = Builder()
+    props: dict = {}
+    labels: dict = {}
+    for _ in range(r.randint(3, 9)):
+        words = _field_words(r)
+        key = _render_key(r, words)
+        if key in props:
+            continue
+        kind = r.choice(_KINDS)
+        in_schema = r.random() < 0.85
+        in_text = r.random() < 0.75
+        schema: dict = {}
+        if kind in ("string", "date"):
+            schema["type"] = "string"
+            if kind == "date":
+                schema["format"] = "date"
+        elif kind == "enum":
+            options = sorted({r.choice(VOCAB) for _ in range(r.randint(2, 5))})
+            if len(options) < 2:
+                options.append(options[0] + "s")
+            schema["enum"] = options
+        else:
+            schema["type"] = kind
+        if r.random() < 0.6:
+            schema["description"] = r.choice(["The ", "", "Recorded "]) + " ".join(words) + r.choice(["", " value", " of the record"])
+        if in_schema:
+            props[key] = schema
+            labels[key] = None
+        if not in_text:
+            continue
+        if b.n:
+            b.lit(sep)
+        if r.random() < 0.12:
+            b.lit(r.choice(NOISE) + sep)
+        label = _render_label(r, words)
+        if kind == "boolean":
+            v = r.random() < 0.5
+            b.lit(f"{label}: {r.choice(_BOOL_WORDS)[0 if v else 1]}")
+            if in_schema:
+                labels[key] = {"choice": v}
+            continue
+        if kind == "enum":
+            opt = r.choice(schema["enum"])
+            b.lit(f"{label}: {r.choice([opt, opt.upper(), opt.title()]) if r.random() < 0.3 else opt}")
+            if in_schema:
+                labels[key] = {"choice": opt}
+            continue
+        if r.random() < 0.3:  # same-kind distractor under a different label
+            b.lit(f"{_render_label(r, _field_words(r))}: {_random_value(r, kind)}{sep}")
+        b.lit(f"{label} is " if style == "prose" and r.random() < 0.5 else f"{label}: ")
+        span = b.val(_random_value(r, kind))
+        if style == "prose":
+            b.lit(".")
+        if in_schema:
+            labels[key] = {"span": span}
+    if not props:
+        props["note"] = {"type": "string"}
+        labels["note"] = None
+    return {"text": b.text(), "schema": {"type": "object", "properties": props}, "labels": labels, "domain": "random"}
+
+
+def mixed_sampler(seed: int, domains: list[str], random_frac: float):
+    """Fixed-domain documents, plus invented-schema documents with probability `random_frac`."""
+    r = random.Random(seed)
+    return lambda: make_random_example(r) if r.random() < random_frac else make_example(r, r.choice(domains))

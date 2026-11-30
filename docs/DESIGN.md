@@ -173,7 +173,13 @@ Supported:
 - `x-verbex-max-items` or `maxItems` (number of array slots; default 8, maximum 64), `x-verbex-decimal`, `x-verbex-dayfirst`
 - `additionalProperties: true/false`, and annotations (`default`, `examples`, `$schema`, `$id`, `$comment`, `readOnly`, `writeOnly`, `deprecated`)
 
-Accepted but not enforced, each with a compile-time warning: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `minItems`, `uniqueItems`. These are common in Pydantic output, so rejecting them would break plug-and-play. Enforcing them after normalization is on the roadmap.
+Enforced exactly after normalization (`schema::Constraints`):
+- `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (both the draft 2020-12 numeric form and the draft-4 boolean form) on numbers and integers. Comparison is exact decimal comparison on the normalized string, with no float, so `1000.00` against `maximum: 1000` is decided exactly.
+- `minLength` and `maxLength` on strings, counted in Unicode characters.
+
+A violating value becomes null, with a warning naming the keyword.
+
+Accepted but not enforced, each with a compile-time warning: `multipleOf`, `minItems`, `uniqueItems`.
 
 Ignored on purpose: `required`. Every field can be null (G4). A required field that comes out null is reported in `warnings`, and is never filled in.
 
@@ -277,6 +283,37 @@ Out of domain, choices do not transfer at all yet, because the `job` enum values
 
 Zero-shot transfer to `job` is good for dates and strings, which share surface forms with the training domains, and poor for numbers and integers (`salary_min`, `years_experience`). The model has learned key-specific number cues rather than schema semantics. Schema-description diversity and teacher data are the expected remedies, and they are the next research step.
 
+**E3: invented-schema curriculum (`--random-frac 0.5`).** Half of the training documents use schemas invented on the fly (`synth.make_random_example`). Field names come from a 338-word vocabulary, the text label is derived from the field name, and enum options and yes/no booleans are random. **Every content word of the held-out `job` domain is excluded from that vocabulary**, so any transfer must come from a learned skill of matching schema words to document labels, not from memorized words. Same budget as E2 (3,000 steps).
+
+| Run | Split | P | R | F1 | Fabrication | F1 by kind (date / int / number / string / enum / bool) |
+|---|---|---|---|---|---|---|
+| E2 | in-domain | 0.93 | 0.87 | 0.90 | 0.4% | 1.00 / 0.93 / 0.90 / 0.90 / 0.56 / 1.00 |
+| E2 | held-out `job` | 0.81 | 0.41 | 0.54 | 7.1% | 1.00 / 0.11 / 0.07 / 0.75 / 0.02 / 0.03 |
+| E3 | in-domain | 0.84 | 0.78 | 0.81 | 6.8% | 0.84 / 0.75 / 0.70 / 0.84 / 0.82 / 0.87 |
+| E3 | held-out `job` | 0.87 | 0.58 | **0.70** | 7.4% | 0.99 / 0.60 / 0.64 / 0.85 / 0.22 / 0.38 |
+
+Zero-shot F1 on `job` rose from 0.54 to 0.70: integers 0.11 → 0.60, numbers 0.07 → 0.64. This supports the hypothesis that schema diversity, not domain count, drives transfer. In-domain F1 fell from 0.90 to 0.81, but the run was under-trained: final training loss was 0.98, against 0.05 for E2, with half the fixed-domain data.
+
+Float/integer agreement was 0.937, so the run **failed the 0.95 export check**. That is expected for a model that has not converged: many decisions sit close to a threshold, where quantization can flip them. E4 trains the same mix for longer.
+
+**E4: same mix as E3, trained longer (8,000 steps, QAT from step 6,000).** Float/integer agreement was 0.976, so the run passed the export check.
+
+| Run | Split | P | R | F1 | Fabrication | F1 by kind (date / int / number / string / enum / bool) |
+|---|---|---|---|---|---|---|
+| E4 | in-domain | 0.91 | 0.89 | **0.90** | 1.4% | 0.99 / 0.92 / 0.90 / 0.89 / 0.73 / 1.00 |
+| E4 | held-out `job` | 0.78 | 0.71 | **0.74** | 15.8% | 1.00 / 0.85 / 0.75 / 0.76 / 0.39 / 0.66 |
+
+With enough training, the invented-schema curriculum costs nothing in-domain (F1 0.90, matching E2, and enums improve from 0.56 to 0.73). Zero-shot F1 rises to 0.74, against 0.54 for E2: integers 0.11 → 0.85, numbers 0.07 → 0.75. The new weakness is out-of-domain fabrication (15.8%). The model answers more readily on unfamiliar schemas.
+
+**E4 + calibration.** Margins are calibrated on 600 *invented-schema* documents (never on `job`) and then evaluated on the same held-out sets.
+
+| Margins | Job F1 | Job fabrication | In-domain F1 | In-domain fabrication |
+|---|---|---|---|---|
+| 0 (uncalibrated) | 0.74 | 15.8% | 0.90 | 1.4% |
+| Precision target 0.95 | 0.37 | **3.0%** | 0.87 | **0.0%** |
+
+Calibration learned on invented schemas transfers as abstention control: out-of-domain fabrication falls about 5×, and in-domain fabrication falls to zero. Out-of-domain recall falls from 0.71 to 0.23, so on unfamiliar schemas the model's confidence is genuinely lower. The precision target is the deployment dial between "never guess" and "answer more". Closing the gap (high recall *and* low fabrication out of domain) is the job of byte-level pretraining and teacher-labelled real data.
+
 ## 12. Repository map
 
 ```text
@@ -286,6 +323,7 @@ verbex/
   crates/verbex-cli/        `verbex extract` single binary
   crates/verbex-py/         Python binding (PyO3/maturin) -> `pip install verbex`
   crates/verbex-wasm/       JS/WASM binding (wasm-bindgen) -> `npm install verbex`
+  crates/verbex-ffi/        C ABI (`include/verbex.h`, lib `verbex_c`) for C/C++/Go/C#/Java/...
   training/                 PyTorch model (QAT), data alignment, exporter
   tests/vectors/            shared Rust<->Python parity vectors
   .github/workflows/        cross-platform determinism matrix

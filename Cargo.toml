@@ -5,10 +5,11 @@ members = [
     "crates/verbex-cli",
     "crates/verbex-py",
     "crates/verbex-wasm",
+    "crates/verbex-ffi",
 ]
 # The Python and WASM bindings need their own toolchains (maturin / wasm-pack);
 # plain `cargo test` only builds core + cli.
-default-members = ["crates/verbex-core", "crates/verbex-cli"]
+default-members = ["crates/verbex-core", "crates/verbex-cli", "crates/verbex-ffi"]
 
 [workspace.package]
 version = "0.2.0"

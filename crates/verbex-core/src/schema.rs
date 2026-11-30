@@ -95,6 +95,96 @@ pub struct Leaf {
     pub decimal: Option<char>,
     /// Day-first date parsing (`x-verbex-dayfirst`).
     pub dayfirst: bool,
+    /// Value constraints, enforced exactly after normalization.
+    pub constraints: Constraints,
+}
+
+/// `minimum`/`maximum` (exact decimal strings) and string length bounds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Constraints {
+    /// (bound, exclusive)
+    pub minimum: Option<(String, bool)>,
+    pub maximum: Option<(String, bool)>,
+    pub min_length: Option<u64>,
+    pub max_length: Option<u64>,
+}
+
+impl Constraints {
+    pub fn is_empty(&self) -> bool {
+        *self == Constraints::default()
+    }
+
+    fn from_schema(obj: &Map<String, Value>, at: &str) -> Result<Self> {
+        let num = |k: &str| -> Result<Option<String>> {
+            match obj.get(k) {
+                None | Some(Value::Bool(_)) => Ok(None),
+                Some(Value::Number(n)) => Ok(Some(n.to_string())),
+                Some(_) => Err(Error::Schema(format!("{at}: '{k}' must be a number"))),
+            }
+        };
+        let len = |k: &str| -> Result<Option<u64>> {
+            match obj.get(k) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| Error::Schema(format!("{at}: '{k}' must be a non-negative integer"))),
+            }
+        };
+        // Draft 2020-12: exclusiveMinimum is a number. Draft 4: a boolean modifying minimum.
+        let bool_excl = |k: &str| obj.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let pick = |a: Option<(String, bool)>, b: Option<(String, bool)>, want_larger: bool| match (a, b) {
+            (Some(x), Some(y)) => {
+                let o = crate::normalize::cmp_decimal(&y.0, &x.0);
+                Some(if (want_larger && o.is_ge()) || (!want_larger && o.is_le()) { y } else { x })
+            }
+            (x, y) => x.or(y),
+        };
+        let minimum = pick(
+            num("minimum")?.map(|m| (m, bool_excl("exclusiveMinimum"))),
+            num("exclusiveMinimum")?.map(|m| (m, true)),
+            true,
+        );
+        let maximum = pick(
+            num("maximum")?.map(|m| (m, bool_excl("exclusiveMaximum"))),
+            num("exclusiveMaximum")?.map(|m| (m, true)),
+            false,
+        );
+        Ok(Constraints { minimum, maximum, min_length: len("minLength")?, max_length: len("maxLength")? })
+    }
+
+    /// Checks a normalized value; returns the violated keyword, if any.
+    pub fn violation(&self, kind: &LeafKind, value: &str) -> Option<&'static str> {
+        use crate::normalize::cmp_decimal;
+        match kind {
+            LeafKind::Number | LeafKind::Integer => {
+                if let Some((m, excl)) = &self.minimum {
+                    let c = cmp_decimal(value, m);
+                    if c.is_lt() || (*excl && c.is_eq()) {
+                        return Some(if *excl { "exclusiveMinimum" } else { "minimum" });
+                    }
+                }
+                if let Some((m, excl)) = &self.maximum {
+                    let c = cmp_decimal(value, m);
+                    if c.is_gt() || (*excl && c.is_eq()) {
+                        return Some(if *excl { "exclusiveMaximum" } else { "maximum" });
+                    }
+                }
+                None
+            }
+            LeafKind::String => {
+                let n = value.chars().count() as u64;
+                if self.min_length.is_some_and(|m| n < m) {
+                    return Some("minLength");
+                }
+                if self.max_length.is_some_and(|m| n > m) {
+                    return Some("maxLength");
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -116,9 +206,10 @@ const ANNOTATIONS: &[&str] = &[
     "description", "title", "$schema", "$id", "$comment", "default", "examples",
     "readOnly", "writeOnly", "deprecated", "required", "$defs", "definitions",
 ];
-const IGNORED_VALIDATION: &[&str] = &[
-    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength",
-    "maxLength", "minItems", "uniqueItems", "multipleOf",
+const IGNORED_VALIDATION: &[&str] = &["minItems", "uniqueItems", "multipleOf"];
+/// Enforced after normalization (see `Constraints`).
+const ENFORCED_VALIDATION: &[&str] = &[
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength",
 ];
 const STRUCTURAL: &[&str] = &[
     "type", "properties", "items", "enum", "format", "$ref", "anyOf", "oneOf",
@@ -188,7 +279,11 @@ impl<'a> Compiler<'a> {
 
     fn check_keywords(&mut self, obj: &Map<String, Value>, at: &str) -> Result<()> {
         for k in obj.keys() {
-            if STRUCTURAL.contains(&k.as_str()) || ANNOTATIONS.contains(&k.as_str()) || k.starts_with("x-verbex-") {
+            if STRUCTURAL.contains(&k.as_str())
+                || ANNOTATIONS.contains(&k.as_str())
+                || ENFORCED_VALIDATION.contains(&k.as_str())
+                || k.starts_with("x-verbex-")
+            {
                 continue;
             }
             if IGNORED_VALIDATION.contains(&k.as_str()) {
@@ -277,7 +372,7 @@ impl<'a> Compiler<'a> {
             if vals.is_empty() || vals.iter().any(|v| v.is_object() || v.is_array()) {
                 return Err(Error::Schema(format!("{at}: enum values must be non-empty scalars")));
             }
-            return self.leaf(path, LeafKind::Enum(vals), required, ctx);
+            return self.leaf(path, LeafKind::Enum(vals), required, ctx, Constraints::default());
         }
 
         match ty.as_str() {
@@ -342,16 +437,23 @@ impl<'a> Compiler<'a> {
                         LeafKind::String
                     }
                 };
-                self.leaf(path, kind, required, ctx)
+                let cons = Constraints::from_schema(obj, &at)?;
+                self.leaf(path, kind, required, ctx, cons)
             }
-            "number" => self.leaf(path, LeafKind::Number, required, ctx),
-            "integer" => self.leaf(path, LeafKind::Integer, required, ctx),
-            "boolean" => self.leaf(path, LeafKind::Boolean, required, ctx),
+            "number" => {
+                let cons = Constraints::from_schema(obj, &at)?;
+                self.leaf(path, LeafKind::Number, required, ctx, cons)
+            }
+            "integer" => {
+                let cons = Constraints::from_schema(obj, &at)?;
+                self.leaf(path, LeafKind::Integer, required, ctx, cons)
+            }
+            "boolean" => self.leaf(path, LeafKind::Boolean, required, ctx, Constraints::default()),
             other => Err(Error::Schema(format!("{at}: unsupported type '{other}'"))),
         }
     }
 
-    fn leaf(&mut self, path: &[PathSeg], kind: LeafKind, required: bool, ctx: Ctx) -> Result<Node> {
+    fn leaf(&mut self, path: &[PathSeg], kind: LeafKind, required: bool, ctx: Ctx, constraints: Constraints) -> Result<Node> {
         if self.leaves.len() >= MAX_LEAVES {
             return Err(Error::Schema(format!("schema expands to more than {MAX_LEAVES} leaves")));
         }
@@ -366,6 +468,7 @@ impl<'a> Compiler<'a> {
             required,
             decimal: ctx.decimal,
             dayfirst: ctx.dayfirst,
+            constraints,
         });
         Ok(Node::Leaf(self.leaves.len() - 1))
     }

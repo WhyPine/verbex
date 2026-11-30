@@ -357,6 +357,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "verbex-ffi"
+version = "0.2.0"
+dependencies = [
+ "verbex-core",
+]
+
+[[package]]
 name = "verbex-py"
 version = "0.2.0"
 dependencies = [

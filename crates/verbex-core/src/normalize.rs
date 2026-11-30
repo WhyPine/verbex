@@ -118,6 +118,59 @@ pub fn parse_number(raw: &str, decimal: Option<char>, integer: bool) -> Option<S
     Some(out)
 }
 
+/// Exact comparison of decimal strings (optional sign, digits, optional
+/// fraction, optional exponent), e.g. "1234.5" vs "1e3". No floating point.
+pub fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    /// (negative, significant digits, exponent) with value = digits * 10^exp.
+    fn parse(s: &str) -> (bool, Vec<u8>, i64) {
+        let s = s.trim();
+        let (neg, s) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.strip_prefix('+').unwrap_or(s)),
+        };
+        let (mant, exp) = match s.find(['e', 'E']) {
+            Some(i) => (&s[..i], s[i + 1..].parse::<i64>().unwrap_or(0)),
+            None => (s, 0),
+        };
+        let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
+        let mut digits: Vec<u8> = ip.bytes().chain(fp.bytes()).filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+        let mut e = exp - fp.len() as i64;
+        while digits.first() == Some(&0) {
+            digits.remove(0);
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+            e += 1;
+        }
+        let neg = neg && !digits.is_empty();
+        (neg, digits, e)
+    }
+    let (an, ad, ae) = parse(a);
+    let (bn, bd, be) = parse(b);
+    let cmp_abs = || -> Ordering {
+        match (ad.is_empty(), bd.is_empty()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        // Position of the leading digit decides first; then digit by digit.
+        (ad.len() as i64 + ae).cmp(&(bd.len() as i64 + be)).then_with(|| {
+            (0..ad.len().max(bd.len()))
+                .map(|i| ad.get(i).copied().unwrap_or(0).cmp(&bd.get(i).copied().unwrap_or(0)))
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+    };
+    match (an, bn) {
+        (false, true) => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        (false, false) => cmp_abs(),
+        (true, true) => cmp_abs().reverse(),
+    }
+}
+
 const MONTHS: [&str; 12] = [
     "january", "february", "march", "april", "may", "june", "july", "august",
     "september", "october", "november", "december",
@@ -222,6 +275,20 @@ mod tests {
         assert_eq!(parse_number("75 kg", None, true).as_deref(), Some("75"));
         assert_eq!(parse_number("She's 34 and lives", None, true), None);
         assert_eq!(parse_number("joined us. 34", None, true), None);
+    }
+
+    #[test]
+    fn decimal_compare() {
+        use std::cmp::Ordering::*;
+        assert_eq!(cmp_decimal("1234.5", "1e3"), Greater);
+        assert_eq!(cmp_decimal("1000", "1e3"), Equal);
+        assert_eq!(cmp_decimal("1000.000", "1000"), Equal);
+        assert_eq!(cmp_decimal("-0", "0"), Equal);
+        assert_eq!(cmp_decimal("-2", "-10"), Greater);
+        assert_eq!(cmp_decimal("0.1", "0.09"), Greater);
+        assert_eq!(cmp_decimal("0.0001", "1e-4"), Equal);
+        assert_eq!(cmp_decimal("99999999999999999999.5", "99999999999999999999.4"), Greater);
+        assert_eq!(cmp_decimal("5", "-5"), Greater);
     }
 
     #[test]

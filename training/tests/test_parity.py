@@ -94,7 +94,7 @@ def test_synth_labels_are_engine_valid():
 
     from verbex_train.synth import DOMAINS, dataset
 
-    recs = dataset(300, 5, list(DOMAINS))
+    recs = dataset(300, 5, list(DOMAINS) + ["random"])
     for rec in recs:
         sj = _json.dumps(rec["schema"])
         plan = _json.loads(_verbex.compile_plan(sj))
