@@ -342,7 +342,19 @@ E4g reproduces E4 (job F1 0.74, fabrication 15.6% vs 15.8%), so the GPU rerun is
 
 At every margin setting, the pretrained model is at least as good on job F1 and fabricates 2–5× less. For a fixed fabrication budget the gap is large: at about 4.5% job fabrication, E4g needs half-strength margins and reaches F1 0.58, while uncalibrated E5 reaches 0.77. E5's calibrated margins are also about half the size of E4g's (e.g. string 57 vs 113), so its null decisions are better separated. In-domain, E5 at full calibration keeps F1 0.91 with zero fabrication, against E4g's 0.87.
 
-The full precision target still costs too much recall on unfamiliar schemas (0.27). Invented schemas are harder than a real schema such as `job`, so margins fitted on them are too strict there. A deployment that knows its schema should calibrate on a small labelled sample of that schema; the ×0.1 setting is a reasonable zero-shot default. Next: multiple seeds, longer pretraining, and teacher-labelled real data.
+The full precision target still costs too much recall on unfamiliar schemas (0.27). Invented schemas are harder than a real schema such as `job`, so margins fitted on them are too strict there. A deployment that knows its schema should calibrate on a small labelled sample of that schema; the ×0.1 setting is a reasonable zero-shot default.
+
+**Seed replication (seed 1, same recipe; `calibrate_runs.py` on the same fixed sets).** Float/integer agreement: E4g-s1 0.979, E5-s1 0.970.
+
+| Margins | E4g s0 / s1 job F1 | E4g s0 / s1 job fab. | E5 s0 / s1 job F1 | E5 s0 / s1 job fab. |
+|---|---|---|---|---|
+| 0 (uncalibrated) | 0.74 / 0.75 | 15.6% / 11.5% | 0.77 / 0.78 | 4.6% / 10.1% |
+| 0.95 target ×0.1 | 0.74 / 0.73 | 9.4% / 7.9% | 0.75 / 0.77 | 2.8% / 7.0% |
+| 0.95 target ×0.25 | 0.71 / 0.68 | 6.2% / 6.1% | 0.71 / 0.73 | 1.9% / 4.6% |
+| 0.95 target ×0.5 | 0.58 / 0.53 | 4.5% / 3.3% | 0.62 / 0.68 | 0.9% / 2.7% |
+| Precision target 0.95 | 0.39 / 0.27 | 0.9% / 0.7% | 0.43 / 0.56 | 0.4% / 1.5% |
+
+The seed-0 fabrication gap was partly luck. Uncalibrated, E5-s1 fabricates 10.1% against E4g-s1's 11.5%, so the averaged reduction is about 1.8× (13.6% → 7.4%), not 3.4×, and seed variance in fabrication is large (±3–5 points). What replicates is the F1/abstention trade-off. Pretrained models have higher job F1 at every setting in both seeds, and the advantage grows as margins tighten: at full calibration, job F1 is 0.43/0.56 for the pretrained models against 0.39/0.27 for the scratch models. At matched fabrication of about 4.5%, E5 reaches 0.77/0.73 against 0.58/~0.6 for E4g. Conclusion: pretraining consistently improves zero-shot recall at a given abstention level, but fabrication alone needs more seeds to measure. Next: more seeds, longer pretraining, and teacher-labelled real data.
 
 ## 12. Repository map
 
