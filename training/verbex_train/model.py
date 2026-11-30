@@ -238,6 +238,29 @@ class VerbexModel(nn.Module):
         r = self.obs["radd"](x + back[patch_idx])
         return self.obs["bn"](self.byte_norm(r)), pn
 
+    def encode_docs(self, ids, ngrams, mask, patch_idx, n_patches):
+        """Batched `encode_doc` for pretraining. ids/mask/patch_idx [B,T] (patch_idx
+        is per document), ngrams [B,K,T], n_patches: list of B ints.
+        Returns byte states [B,T,dl] and patch states [B,P,d] (padded)."""
+        B, T = ids.shape
+        dev = ids.device
+        x = self.local_encode(ids, ngrams, mask)
+        dl = x.shape[-1]
+        P = max(1, max(n_patches))
+        flat = patch_idx + torch.arange(B, device=dev)[:, None] * P
+        sel = flat[mask]
+        sums = torch.zeros(B * P, dl, device=dev, dtype=x.dtype).index_add_(0, sel, x[mask])
+        counts = torch.zeros(B * P, device=dev, dtype=x.dtype).index_add_(0, sel, torch.ones_like(sel, dtype=x.dtype))
+        p = self.obs["patch_in"](self.patch_in((sums / counts.clamp(min=1)[:, None]).view(B, P, dl)))
+        pmask = torch.arange(P, device=dev)[None] < torch.tensor(n_patches, device=dev)[:, None]
+        allowed = pmask[:, None, :].expand(B, P, P)
+        for b in self.glob:
+            p = b(p, allowed)
+        pn = self.obs["gn"](self.global_norm(p))
+        back = self.obs["refine"](self.refine(pn)).reshape(B * P, dl)
+        r = self.obs["radd"](x + back[flat])
+        return self.obs["bn"](self.byte_norm(r)), pn
+
     def encode_fields(self, q_ids, q_ngrams, q_mask, patches):
         """q_*: [L,Tq] batch of leaf queries; patches [P,d]. Returns [L,d]."""
         L = q_ids.shape[0]

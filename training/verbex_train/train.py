@@ -133,6 +133,7 @@ def main(argv=None):
     ap.add_argument("--qat-from", type=float, default=0.6, help="fraction of steps before QAT starts")
     ap.add_argument("--out", default="model.vbx")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init", help="pretrained checkpoint (pretrain.py) to start from")
     ap.add_argument("--eval", type=int, default=200)
     ap.add_argument("--min-agreement", type=float, default=0.95,
                     help="fail if the integer engine disagrees with the float model more often than this")
@@ -150,6 +151,12 @@ def main(argv=None):
         c = Config(**json.load(open(args.config)))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model = VerbexModel(c).to(dev)
+    if args.init:
+        ck = torch.load(args.init, map_location=dev, weights_only=False)
+        own = model.state_dict()
+        loaded = {k: v for k, v in ck["state"].items() if k in own and own[k].shape == v.shape}
+        model.load_state_dict(loaded, strict=False)
+        print(f"initialized {len(loaded)}/{len(own)} tensors from {args.init}")
 
     if args.synth:
         from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, mixed_sampler

@@ -191,7 +191,12 @@ Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
 
 ## 8. Training plan (`training/`)
 
-1. **Byte pretraining.** Train the local encoder plus the global encoder as a masked-span denoiser over bytes: FineWeb-Edu text plus synthetic OCR-noise variants plus forms, receipts and tables rendered to text. Encoder-only pretraining at about 100M parameters is cheap compared with LLM pretraining.
+1. **Byte pretraining** (`pretrain.py`, implemented). The document encoder that extraction uses (byte and hashed n-gram embeddings, local encoder, deterministic patching, global transformer, byte refinement) is trained as a masked-span denoiser over raw bytes.
+   - About 15% of bytes, in spans of mean length 6, are replaced with `0xFF`, a byte that never occurs in valid UTF-8. The patcher classes it as a word byte, so a masked span becomes ordinary word-like patches.
+   - A linear head on the refined byte states predicts the original bytes, and is discarded afterwards. Extraction training starts from the encoder with `train.py --init`.
+   - Training is batched and padded on the GPU. The n-gram hashing is vectorized in numpy and tested to be bit-identical to the engine's.
+   - Current corpus: one FineWeb-Edu shard (`sample/10BT/000_00000.parquet`, 726k documents, ODC-By license). Its last row group is held out for evaluation.
+   - Planned additions: synthetic OCR-noise variants, and forms, receipts and tables rendered to text.
 2. **Extraction data by distillation.**
    - **Teacher labeling** (`teacher.py`, implemented): Claude labels about 50–200k documents across varied schemas. For each leaf of the engine's compiled plan it returns a verbatim quote plus a unique evidence quote, using structured outputs, so the response is always parseable JSON. Server-side refusal fallback is on. The script resumes from the last labeled input line.
    - Each label is aligned to a byte span with `align.py`. Exact match comes first, and the evidence quote is used to break ties between multiple occurrences. A label that cannot be aligned, or a typed quote the engine cannot normalize, becomes `{"ignore": true}`. That leaf is excluded from the loss, neither fuzz-matched nor turned into null. The model never learns to point at text that isn't there, and never learns to abstain on a value that may be present.
@@ -313,6 +318,17 @@ With enough training, the invented-schema curriculum costs nothing in-domain (F1
 | Precision target 0.95 | 0.37 | **3.0%** | 0.87 | **0.0%** |
 
 Calibration learned on invented schemas transfers as abstention control: out-of-domain fabrication falls about 5×, and in-domain fabrication falls to zero. Out-of-domain recall falls from 0.71 to 0.23, so on unfamiliar schemas the model's confidence is genuinely lower. The precision target is the deployment dial between "never guess" and "answer more". Closing the gap (high recall *and* low fabrication out of domain) is the job of byte-level pretraining and teacher-labelled real data.
+
+**E5: byte-level pretraining.** The small encoder is pretrained for 20,000 steps of masked-span denoising (§8.1) on one FineWeb-Edu shard (726k documents; last row group held out), reaching held-out masked-byte accuracy 0.277. E5 then runs the E4 recipe exactly (synth, random-frac 0.5, 8,000 steps, QAT from step 6,000, lr 2e-3) starting from that checkpoint. E4g is the same recipe from scratch on the same GPU, so the only difference between E4g and E5 is the initialization. Float/integer agreement: E4g 0.974, E5 0.969 (both pass). No calibration (margins 0).
+
+| Run | Split | P | R | F1 | Fabrication | F1 by kind (date / int / number / string / enum / bool) |
+|---|---|---|---|---|---|---|
+| E4g (scratch) | in-domain | 0.92 | 0.89 | **0.90** | 1.6% | 0.99 / 0.90 / 0.89 / 0.89 / 0.75 / 1.00 |
+| E4g (scratch) | held-out `job` | 0.78 | 0.70 | **0.74** | 15.6% | 1.00 / 0.89 / 0.76 / 0.78 / 0.27 / 0.66 |
+| E5 (pretrained) | in-domain | 0.93 | 0.90 | **0.92** | 1.0% | 0.99 / 0.92 / 0.90 / 0.91 / 0.79 / 0.99 |
+| E5 (pretrained) | held-out `job` | 0.90 | 0.67 | **0.77** | **4.6%** | 0.99 / 0.83 / 0.68 / 0.82 / 0.61 / 0.45 |
+
+E4g reproduces E4 (job F1 0.74, fabrication 15.6% vs 15.8%), so the GPU rerun is a fair baseline. Pretraining's main effect is on out-of-domain abstention: fabrication on the unseen `job` schema falls from 15.6% to 4.6% (3.4×) with no calibration at all, while job F1 rises from 0.74 to 0.77 (precision 0.78 → 0.90, recall 0.70 → 0.67). Uncalibrated E5 is close to calibrated E4 on fabrication (4.6% vs 3.0%) at twice the F1 (0.77 vs 0.37). Enums improve both in-domain (0.75 → 0.79) and out of domain (0.27 → 0.61); booleans and numbers out of domain get worse (0.66 → 0.45, 0.76 → 0.68). Caveats: one seed per arm, one shard of pretraining text, and the fine-tuning recipe was tuned for scratch training. Next: calibrate E5, multiple seeds, and longer pretraining.
 
 ## 12. Repository map
 
