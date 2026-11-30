@@ -50,6 +50,13 @@ class Config:
                       n_global=4, n_field=2, window=32, p_max=8, ngram_min=3, ngram_max=5, buckets=8191,
                       max_span=64, max_doc_bytes=4096, max_query_bytes=256)
 
+    @staticmethod
+    def medium() -> "Config":
+        """~4x small: the pretraining scaling step (E6)."""
+        return Config(d_model=256, n_heads=8, d_ff=768, d_local=128, n_heads_local=4, d_ff_local=384, n_local=2,
+                      n_global=6, n_field=2, window=32, p_max=8, ngram_min=3, ngram_max=5, buckets=16381,
+                      max_span=64, max_doc_bytes=4096, max_query_bytes=256)
+
     @property
     def n_ngrams(self) -> int:
         return self.ngram_max + 1 - self.ngram_min

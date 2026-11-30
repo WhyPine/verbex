@@ -120,7 +120,7 @@ def evaluate_engine(model_bytes: bytes, records: list[dict]) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="tiny", help="tiny | base | path to JSON")
+    ap.add_argument("--config", default="tiny", help="tiny | small | medium | base | path to JSON")
     ap.add_argument("--data", help="training JSONL")
     ap.add_argument("--toy", action="store_true", help="train on synthetic toy data")
     ap.add_argument("--random-frac", type=float, default=0.0,
@@ -145,6 +145,8 @@ def main(argv=None):
         c = Config.tiny()
     elif args.config == "small":
         c = Config.small()
+    elif args.config == "medium":
+        c = Config.medium()
     elif args.config == "base":
         c = Config()
     else:

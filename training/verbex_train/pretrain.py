@@ -184,7 +184,7 @@ def main(argv=None):
     ap.add_argument("--eval-every", type=int, default=1000)
     args = ap.parse_args(argv)
 
-    c = {"tiny": Config.tiny, "small": Config.small, "base": Config}[args.config]()
+    c = {"tiny": Config.tiny, "small": Config.small, "medium": Config.medium, "base": Config}[args.config]()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
     files = corpus_files(args.corpus)

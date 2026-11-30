@@ -354,7 +354,23 @@ The full precision target still costs too much recall on unfamiliar schemas (0.2
 | 0.95 target ×0.5 | 0.58 / 0.53 | 4.5% / 3.3% | 0.62 / 0.68 | 0.9% / 2.7% |
 | Precision target 0.95 | 0.39 / 0.27 | 0.9% / 0.7% | 0.43 / 0.56 | 0.4% / 1.5% |
 
-The seed-0 fabrication gap was partly luck. Uncalibrated, E5-s1 fabricates 10.1% against E4g-s1's 11.5%, so the averaged reduction is about 1.8× (13.6% → 7.4%), not 3.4×, and seed variance in fabrication is large (±3–5 points). What replicates is the F1/abstention trade-off. Pretrained models have higher job F1 at every setting in both seeds, and the advantage grows as margins tighten: at full calibration, job F1 is 0.43/0.56 for the pretrained models against 0.39/0.27 for the scratch models. At matched fabrication of about 4.5%, E5 reaches 0.77/0.73 against 0.58/~0.6 for E4g. Conclusion: pretraining consistently improves zero-shot recall at a given abstention level, but fabrication alone needs more seeds to measure. Next: more seeds, longer pretraining, and teacher-labelled real data.
+The seed-0 fabrication gap was partly luck. Uncalibrated, E5-s1 fabricates 10.1% against E4g-s1's 11.5%, so the averaged reduction is about 1.8× (13.6% → 7.4%), not 3.4×, and seed variance in fabrication is large (±3–5 points). What replicates is the F1/abstention trade-off. Pretrained models have higher job F1 at every setting in both seeds, and the advantage grows as margins tighten: at full calibration, job F1 is 0.43/0.56 for the pretrained models against 0.39/0.27 for the scratch models. At matched fabrication of about 4.5%, E5 reaches 0.77/0.73 against 0.58/~0.6 for E4g. Conclusion: pretraining consistently improves zero-shot recall at a given abstention level, but fabrication alone needs more seeds to measure.
+
+**E6: scaling the encoder (medium config, 12.2M parameters, about 4.5× small).** Pretraining uses the same corpus and recipe (20,000 steps), and held-out masked-byte accuracy rises from 0.277 (small) to **0.299**. The bigger model learns more from the same text, and its curve is still rising slowly at the end. E6 (pretrained) and E6g (scratch) then run the E5 fine-tuning recipe unchanged, one seed each. Float/integer agreement: E6 0.970, E6g 0.972.
+
+| Margins | E6g job F1 / fab. | E6 job F1 / fab. | E6g / E6 in-domain F1 |
+|---|---|---|---|
+| 0 (uncalibrated) | 0.70 / 13.4% | **0.76** / 10.0% | 0.93 / 0.94 |
+| 0.95 target ×0.1 | 0.69 / 10.6% | **0.75** / 8.3% | 0.93 / 0.94 |
+| 0.95 target ×0.25 | 0.65 / 5.9% | **0.71** / 7.7% | 0.93 / 0.94 |
+| 0.95 target ×0.5 | 0.54 / 2.2% | **0.62** / 5.2% | 0.92 / 0.94 |
+| Precision target 0.95 | 0.36 / 0.3% | **0.46** / 2.2% | 0.90 / 0.92 |
+
+1. **Scale helps in-domain:** F1 0.93–0.94, against 0.90–0.92 for small, and pretrained E6 holds 0.92 with zero fabrication at full calibration.
+2. **Scale alone does not help zero-shot:** scratch job F1 *drops* from 0.74–0.75 (small) to 0.70 (medium), so the bigger model fits the training domains more closely.
+3. **Pretraining keeps out-of-domain F1 up at either size:** E6 reaches 0.76 against E6g's 0.70, and it is ahead at every margin scale. But at matched fabrication the two medium models are close. For example, E6g ×0.25 gives F1 0.65 at 5.9%, and E6 ×0.5 gives 0.62 at 5.2%. Unlike small seed 0, E6's margins fitted on invented schemas are larger than E6g's.
+
+**Reading across E4–E6:** pretraining reliably improves zero-shot recall and F1. Its effect on the fabrication/recall frontier is within seed noise at both sizes. The out-of-domain ceiling now looks set by the fine-tuning data (one synthetic generator plus invented schemas), not by encoder capacity or pretraining. The next lever is data: teacher-labelled real documents (§8.2), which also give a calibration set that looks like deployment. More seeds per arm would tighten the frontier comparison.
 
 ## 12. Repository map
 
