@@ -9,6 +9,7 @@ Record format (one JSON object per line)::
         "<leaf path>": {"span": [start_byte, end_byte]}   # extractive leaf
                      | {"choice": <enum value or bool>}   # enum / boolean leaf
                      | null                               # absent -> model must abstain
+                     | {"ignore": true}                   # unknown -> excluded from the loss
       }
     }
 
@@ -90,6 +91,8 @@ def encode_example(rec: dict, c: Config) -> Encoded:
     cand_index: dict[bytes, int] = {}
     for i, leaf in enumerate(plan["leaves"]):
         lab = labels.get(leaf["path"])
+        if isinstance(lab, dict) and lab.get("ignore"):
+            continue  # unalignable teacher label: excluded from the loss
         if leaf["candidates"]:
             cids = []
             for cand in leaf["candidates"]:

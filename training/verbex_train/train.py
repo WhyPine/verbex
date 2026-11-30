@@ -27,19 +27,19 @@ def forward_logits(model: VerbexModel, e: Encoded, dev):
     bytes_, patches = model.encode_doc(e.ids.to(dev), e.ngrams.to(dev), e.patch_idx.to(dev), e.n_patches)
     f = model.encode_fields(e.q_ids.to(dev), e.q_ngrams.to(dev), e.q_mask.to(dev), patches)
     null = model.null_logit(f)
-    out = {"null": null, "span": None, "choice": None}
+    out = {"null": null, "null_c": model.null_choice_logit(f), "span": None, "choice": None}
     if e.span_leaves:
         idx = torch.tensor(e.span_leaves, device=dev)
         out["span"] = (idx, *model.span_scores(f[idx], bytes_))
     if e.choice_leaves:
         ci, cn, cm = encode_batch(e.cand_texts, model.c)
         cands = model.encode_candidates(ci.to(dev), cn.to(dev), cm.to(dev))
-        out["choice"] = [model.choice_scores(f[i : i + 1], cands[torch.tensor(cids, device=dev)][None])[0]
+        out["choice"] = [model.choice_scores(f[i : i + 1], cands[torch.tensor(cids, device=dev)][None], bytes_)[0]
                          for i, cids in zip(e.choice_leaves, e.choice_cands)]
     return out
 
 
-def loss_fn(model: VerbexModel, e: Encoded, dev) -> torch.Tensor:
+def loss_fn(model: VerbexModel, e: Encoded, dev, parts: dict | None = None) -> torch.Tensor:
     o = forward_logits(model, e, dev)
     null, losses = o["null"], []
     if o["span"] is not None:
@@ -49,10 +49,15 @@ def loss_fn(model: VerbexModel, e: Encoded, dev) -> torch.Tensor:
         lz = torch.logsumexp(torch.stack([n, torch.logsumexp(st, -1) + torch.logsumexp(en, -1)], -1), -1)
         tgt = torch.stack([n[j] if t is None else st[j, t[0]] + en[j, t[1]] for j, t in enumerate(e.span_targets)])
         losses.append(lz - tgt)
+        if parts is not None:
+            parts.setdefault("span", []).append(float((lz - tgt).mean()))
     if o["choice"] is not None:
         for i, scores, t in zip(e.choice_leaves, o["choice"], e.choice_targets):
-            logits = torch.cat([null[i : i + 1], scores])
-            losses.append(F.cross_entropy(logits[None], torch.tensor([t], device=dev))[None])
+            logits = torch.cat([o["null_c"][i : i + 1], scores])
+            ce = F.cross_entropy(logits[None], torch.tensor([t], device=dev))
+            losses.append(ce[None])
+            if parts is not None:
+                parts.setdefault("choice", []).append(float(ce))
     return torch.cat(losses).mean()
 
 
@@ -76,7 +81,7 @@ def float_predict(model: VerbexModel, e: Encoded, dev) -> list:
     if o["choice"] is not None:
         for i, scores in zip(e.choice_leaves, o["choice"]):
             k = int(scores.argmax())
-            if scores[k] > o["null"][i]:
+            if scores[k] > o["null_c"][i]:
                 preds[i] = ("choice", k)
     return preds
 
@@ -118,6 +123,8 @@ def main(argv=None):
     ap.add_argument("--config", default="tiny", help="tiny | base | path to JSON")
     ap.add_argument("--data", help="training JSONL")
     ap.add_argument("--toy", action="store_true", help="train on synthetic toy data")
+    ap.add_argument("--synth", action="store_true",
+                    help="train on the multi-domain generator (synth.py); evaluate in-domain and on the held-out 'job' domain")
     ap.add_argument("--steps", type=int, default=1500)
     ap.add_argument("--accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=3e-3)
@@ -133,6 +140,8 @@ def main(argv=None):
     rng = random.Random(args.seed)
     if args.config == "tiny":
         c = Config.tiny()
+    elif args.config == "small":
+        c = Config.small()
     elif args.config == "base":
         c = Config()
     else:
@@ -140,7 +149,12 @@ def main(argv=None):
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model = VerbexModel(c).to(dev)
 
-    if args.toy:
+    if args.synth:
+        from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, sampler
+
+        sample = sampler(args.seed, TRAIN_DOMAINS)
+        held = dataset(args.eval, 10_000 + args.seed, TRAIN_DOMAINS)
+    elif args.toy:
         sample = lambda: toy_example(rng)  # noqa: E731
         held_rng = random.Random(10_000 + args.seed)
         held = [toy_example(held_rng) for _ in range(args.eval)]
@@ -161,19 +175,22 @@ def main(argv=None):
             print(f"step {step}: quantization-aware training on")
         opt.zero_grad()
         total = 0.0
+        parts: dict = {}
         for _ in range(args.accum):
-            loss = loss_fn(model, encode_example(sample(), c), dev) / args.accum
+            loss = loss_fn(model, encode_example(sample(), c), dev, parts) / args.accum
             loss.backward()
             total += float(loss)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
         if step % 100 == 0 or step == args.steps - 1:
-            print(f"step {step:5d}  loss {total:.4f}  {time.time() - t0:.0f}s", flush=True)
+            pm = {k: sum(v) / len(v) for k, v in parts.items()}
+            print(f"step {step:5d}  loss {total:.4f}  " + "  ".join(f"{k} {v:.3f}" for k, v in pm.items())
+                  + f"  {time.time() - t0:.0f}s", flush=True)
 
     model.eval()
     torch.save({"config": c.to_dict(), "state": model.state_dict(), "qat": model.qat}, args.out + ".pt")
-    data = export(model, args.out, meta={"trained_on": "toy" if args.toy else args.data, "steps": args.steps})
+    data = export(model, args.out, meta={"trained_on": "synth" if args.synth else "toy" if args.toy else args.data, "steps": args.steps})
     print(f"exported {args.out} ({len(data) / 1e6:.2f} MB)")
 
     # Float vs integer agreement and engine accuracy on held-out data.
@@ -197,7 +214,16 @@ def main(argv=None):
                 agree += got == leaf["candidates"][pred[1]]["value"]
     rate = agree / max(n, 1)
     print(f"float-vs-integer decision agreement: {rate:.3f} over {n} fields")
-    print("integer engine on held-out:", evaluate_engine(data, held))
+    if args.synth:
+        from .evaluate import evaluate
+
+        report = {"in_domain": evaluate(data, held),
+                  "heldout_domain_job": evaluate(data, dataset(args.eval, 20_000 + args.seed, HELDOUT_DOMAINS))}
+        print(json.dumps(report, indent=1))
+        with open(args.out + ".eval.json", "w") as f:
+            json.dump(report, f, indent=1)
+    else:
+        print("integer engine on held-out:", evaluate_engine(data, held))
     if rate < args.min_agreement:
         raise SystemExit(f"export check failed: agreement {rate:.3f} < {args.min_agreement}")
 

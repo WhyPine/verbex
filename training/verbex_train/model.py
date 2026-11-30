@@ -43,6 +43,13 @@ class Config:
                       p_max=8, ngram_min=3, ngram_max=4, buckets=257, max_span=64,
                       max_doc_bytes=65536, max_query_bytes=256)
 
+    @staticmethod
+    def small() -> "Config":
+        """~5M-parameter research config: trains in minutes, used for the synth experiments."""
+        return Config(d_model=128, n_heads=4, d_ff=384, d_local=64, n_heads_local=2, d_ff_local=192, n_local=2,
+                      n_global=4, n_field=2, window=32, p_max=8, ngram_min=3, ngram_max=5, buckets=8191,
+                      max_span=64, max_doc_bytes=4096, max_query_bytes=256)
+
     @property
     def n_ngrams(self) -> int:
         return self.ngram_max + 1 - self.ngram_min
@@ -162,7 +169,15 @@ class VerbexModel(nn.Module):
         self.cand_in = QLinear(dl, d)
         self.null_w = nn.Parameter(torch.zeros(d))
         self.null_b = nn.Parameter(torch.zeros(()))
-        names = ["emb", "patch_in", "gn", "refine", "radd", "bn", "field_in", "fn", "se", "cq", "ci"]
+        # Choices get their own null head (span and choice logits live on very
+        # different scales) and a grounding path: each candidate is matched
+        # against the document's byte states, so a choice needs evidence in the
+        # text the same way a span does.
+        self.null_c_w = nn.Parameter(torch.zeros(d))
+        self.null_c_b = nn.Parameter(torch.zeros(()))
+        self.ground_c = QLinear(d, dl)
+        self.ground_f = QLinear(d, dl)
+        names = ["emb", "patch_in", "gn", "refine", "radd", "bn", "field_in", "fn", "se", "cq", "ci", "gc", "gf", "g"]
         self.obs = nn.ModuleDict({n: Observer() for n in names})
         self.qat = False
 
@@ -240,9 +255,15 @@ class VerbexModel(nn.Module):
         return self.obs["ci"](self.cand_in(self.masked_mean(self.local_encode(c_ids, c_ngrams, c_mask), c_mask)))
 
     # -- heads (logits in nats; the engine uses LOGIT_RES units per nat) --------
+    def _null(self, f, w, b):
+        w = fake_quant(w, w.detach().abs().amax().clamp(min=1e-8) / 127) if self.qat else w
+        return f @ w + b
+
     def null_logit(self, f):
-        w = fake_quant(self.null_w, self.null_w.detach().abs().amax().clamp(min=1e-8) / 127) if self.qat else self.null_w
-        return f @ w + self.null_b
+        return self._null(f, self.null_w, self.null_b)
+
+    def null_choice_logit(self, f):
+        return self._null(f, self.null_c_w, self.null_c_b)
 
     def span_scores(self, f, bytes_):
         """Returns (start [L,T], end [L,T])."""
@@ -250,6 +271,15 @@ class VerbexModel(nn.Module):
         eq = self.obs["se"](self.end_q(f))
         return sq @ bytes_.T, eq @ bytes_.T
 
-    def choice_scores(self, f, cands):
-        """f [L,d]; cands [L,C,d] -> [L,C]."""
-        return torch.einsum("ld,lcd->lc", self.obs["cq"](self.choice_q(f)), cands)
+    def choice_scores(self, f, cands, bytes_):
+        """f [L,d]; cands [L,C,d]; bytes_ [T,dl] -> [L,C].
+
+        score_k = <choice_q(f), cand_k> + max_i <ground_c(cand_k) + ground_f(f), byte_i>
+        (the grounding term is 0 for an empty document)."""
+        # 1/sqrt(dim) keeps logits O(1) (as in attention); in the integer
+        # engine the factor folds into the requantization multiplier.
+        sem = torch.einsum("ld,lcd->lc", self.obs["cq"](self.choice_q(f)), cands) / math.sqrt(self.c.d_model)
+        if bytes_.shape[0] == 0:
+            return sem
+        q = self.obs["g"](self.obs["gc"](self.ground_c(cands)) + self.obs["gf"](self.ground_f(f))[:, None, :])
+        return sem + (q @ bytes_.T).amax(-1) / math.sqrt(self.c.d_local)

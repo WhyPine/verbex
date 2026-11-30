@@ -42,6 +42,8 @@ def collect(model_bytes: bytes, records: list[dict]) -> list[tuple[int, int, boo
                 # affect precision.
                 continue
             lab = rec.get("labels", {}).get(leaf["path"])
+            if isinstance(lab, dict) and lab.get("ignore"):
+                continue
             cand = leaf["candidate"]
             if lab is None:
                 ok = False

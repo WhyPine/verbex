@@ -182,10 +182,17 @@ pub fn param_spec(c: &Config) -> ParamSpec {
     s.linear("end_q", d, dl);
     s.linear("choice_q", d, d);
     s.linear("cand_in", dl, d);
+    s.linear("ground_c", d, dl);
+    s.linear("ground_f", d, dl);
+    s.add("ground_add");
     s.t("null.w".into(), DType::I8, &[d]);
+    s.t("null_c.w".into(), DType::I8, &[d]);
     s.scalars.extend(
-        ["null.bias", "null.mult", "null.shift", "span.mult", "span.shift", "choice.mult", "choice.shift"]
-            .map(String::from),
+        [
+            "null.bias", "null.mult", "null.shift", "null_c.bias", "null_c.mult", "null_c.shift",
+            "span.mult", "span.shift", "choice.mult", "choice.shift", "ground.mult", "ground.shift",
+        ]
+        .map(String::from),
     );
     s.t("margins".into(), DType::I32, &[6]);
     s.t("exp_lut".into(), DType::U32, &[256]);
@@ -248,6 +255,28 @@ struct Block {
     add2: AddQ,
 }
 
+/// `logit = requant_wide(<w, f> + bias, mult, shift)`.
+struct NullHead {
+    w: Vec<i8>,
+    bias: i64,
+    mult: i32,
+    shift: u8,
+}
+
+impl NullHead {
+    fn load(s: &TensorStore, p: &str, d: usize) -> Result<Self> {
+        Ok(NullHead {
+            w: s.i8s(&format!("{p}.w"), &[d])?,
+            bias: s.scalar(&format!("{p}.bias"))?,
+            mult: sc_i32(s, &format!("{p}.mult"))?,
+            shift: sc_u8(s, &format!("{p}.shift"))?,
+        })
+    }
+    fn logit(&self, f: &[i8]) -> i64 {
+        requant_wide(dot_i8(&self.w, f) as i64 + self.bias, self.mult, self.shift)
+    }
+}
+
 /// Precomputed keys/values (flat `rows * d`).
 struct Kv {
     k: Vec<i8>,
@@ -275,10 +304,13 @@ pub struct Model {
     end_q: QLinear,
     choice_q: QLinear,
     cand_in: QLinear,
-    null_w: Vec<i8>,
-    null_bias: i64,
-    null_mult: i32,
-    null_shift: u8,
+    ground_c: QLinear,
+    ground_f: QLinear,
+    ground_add: AddQ,
+    ground_mult: i32,
+    ground_shift: u8,
+    null: NullHead,
+    null_c: NullHead,
     span_mult: i32,
     span_shift: u8,
     choice_mult: i32,
@@ -407,10 +439,13 @@ impl Model {
             end_q: load_linear(s, "end_q", d, dl)?,
             choice_q: load_linear(s, "choice_q", d, d)?,
             cand_in: load_linear(s, "cand_in", dl, d)?,
-            null_w: s.i8s("null.w", &[d])?,
-            null_bias: s.scalar("null.bias")?,
-            null_mult: sc_i32(s, "null.mult")?,
-            null_shift: sc_u8(s, "null.shift")?,
+            ground_c: load_linear(s, "ground_c", d, dl)?,
+            ground_f: load_linear(s, "ground_f", d, dl)?,
+            ground_add: load_add(s, "ground_add")?,
+            ground_mult: sc_i32(s, "ground.mult")?,
+            ground_shift: sc_u8(s, "ground.shift")?,
+            null: NullHead::load(s, "null", d)?,
+            null_c: NullHead::load(s, "null_c", d)?,
             span_mult: sc_i32(s, "span.mult")?,
             span_shift: sc_u8(s, "span.shift")?,
             choice_mult: sc_i32(s, "choice.mult")?,
@@ -584,7 +619,21 @@ impl Model {
     }
 
     fn null_logit(&self, f: &[i8]) -> i64 {
-        requant_wide(dot_i8(&self.null_w, f) as i64 + self.null_bias, self.null_mult, self.null_shift)
+        self.null.logit(f)
+    }
+
+    /// Grounding term for one candidate: max over document bytes of
+    /// `<ground_c(cand) + ground_f(f), byte_i>`, in logit units (0 if no bytes).
+    fn ground_logit(&self, gc: &[i8], gf: &[i8], doc: &DocState) -> i64 {
+        if doc.n_bytes == 0 {
+            return 0;
+        }
+        let mut q = gc.to_vec();
+        self.ground_add.apply(&mut q, gf);
+        let mut acc = vec![0i32; doc.n_bytes];
+        par::matmul(&doc.bytes, self.config.d_local, &q, &mut acc);
+        let best = acc.iter().copied().max().unwrap_or(0) as i64;
+        requant_wide(best, self.ground_mult, self.ground_shift)
     }
 
     /// Start and end scores for every byte: `(start, end)`, each `n_bytes` long.
@@ -657,25 +706,35 @@ impl Model {
                 }
             }
         }
-        let cand_vecs = par::map(texts.len(), 1 << 20, |i| self.cand_in.forward_vec(&self.encode_text_pooled(texts[i].as_bytes())));
-        let cands: HashMap<&str, &Vec<i8>> = texts.iter().map(String::as_str).zip(&cand_vecs).collect();
+        // (candidate vector, its grounding projection), per distinct candidate text.
+        let cand_vecs: Vec<(Vec<i8>, Vec<i8>)> = par::map(texts.len(), 1 << 20, |i| {
+            let cv = self.cand_in.forward_vec(&self.encode_text_pooled(texts[i].as_bytes()));
+            let gc = self.ground_c.forward_vec(&cv);
+            (cv, gc)
+        });
+        let cands: HashMap<&str, &(Vec<i8>, Vec<i8>)> = texts.iter().map(String::as_str).zip(&cand_vecs).collect();
 
         par::map(plan.leaves.len(), 1 << 20, |li| {
             let leaf = &plan.leaves[li];
             let f = self.encode_field(leaf.query.as_bytes(), doc);
-            let null = self.null_logit(&f);
             let margin = self.margins[margin_index(&leaf.kind)];
             if leaf.kind.is_choice() {
+                // Choices: own null head; score = semantic match + grounding in the text.
+                let null = self.null_c.logit(&f);
                 let cq = self.choice_q.forward_vec(&f);
+                let gf = self.ground_f.forward_vec(&f);
                 let mut best: Option<(usize, i64)> = None;
                 for (k, (_, text)) in leaf.kind.candidates().iter().enumerate() {
-                    let score = requant_wide(dot_i8(&cq, cands[text.as_str()]) as i64, self.choice_mult, self.choice_shift);
+                    let (cv, gc) = cands[text.as_str()];
+                    let score = requant_wide(dot_i8(&cq, cv) as i64, self.choice_mult, self.choice_shift)
+                        + self.ground_logit(gc, &gf, doc);
                     if best.is_none_or(|(_, b)| score > b) {
                         best = Some((k, score));
                     }
                 }
                 LeafDecision::from(best.map(|(k, s)| (Prediction::Choice(k), s)), null, margin)
             } else {
+                let null = self.null_logit(&f);
                 let best = self.best_span(&f, doc).map(|(s, e, score)| (Prediction::Span { start: s, end: e }, score));
                 LeafDecision::from(best, null, margin)
             }

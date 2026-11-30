@@ -82,3 +82,72 @@ def test_margins_roundtrip_and_effect():
     rows = [(0, 9, True), (0, 8, True), (0, 7, False)] * 10
     m, rep = choose_margins(rows, precision=1.0)
     assert m[0] == 7 and rep["string"]["precision"] == 1.0
+
+
+def test_synth_labels_are_engine_valid():
+    """Every synthetic span label decodes cleanly and normalizes to a non-null
+    value under the engine's own rules (so training never teaches a value the
+    engine would reject)."""
+    import json as _json
+
+    from verbex import _verbex
+
+    from verbex_train.synth import DOMAINS, dataset
+
+    recs = dataset(300, 5, list(DOMAINS))
+    for rec in recs:
+        sj = _json.dumps(rec["schema"])
+        plan = _json.loads(_verbex.compile_plan(sj))
+        kinds = {l["path"]: l for l in plan["leaves"]}
+        tb = rec["text"].encode("utf-8")
+        assert set(rec["labels"]) == set(kinds), (set(rec["labels"]) ^ set(kinds))
+        for path, lab in rec["labels"].items():
+            if lab is None:
+                continue
+            if "span" in lab:
+                s, e = lab["span"]
+                raw = tb[s:e].decode("utf-8")
+                assert raw == raw.strip() and raw
+                assert _verbex.normalize_leaf(sj, path, raw) is not None, (path, raw, kinds[path]["kind"])
+            else:
+                assert lab["choice"] in [c["value"] for c in kinds[path]["candidates"]], (path, lab)
+
+
+def test_teacher_alignment_with_fake_client():
+    """The teacher path end to end with a canned Claude response (no API call)."""
+    import json as _json
+    from types import SimpleNamespace
+
+    from verbex_train.data import encode_example
+    from verbex_train.model import Config
+    from verbex_train.teacher import label_record
+
+    text = "Invoice 7 from ACME Corp. Subtotal: $10.00. Total: $12.50. Status: paid. Total due on receipt."
+    schema = {"type": "object", "properties": {
+        "vendor": {"type": "string"}, "total": {"type": "number"}, "tax": {"type": "number"},
+        "status": {"enum": ["paid", "unpaid"]}, "po": {"type": "string"}}}
+    answer = {"fields": [
+        {"path": "vendor", "quote": "ACME Corp", "evidence": None, "choice": None},
+        {"path": "total", "quote": "$12.50", "evidence": "Total: $12.50", "choice": None},
+        {"path": "tax", "quote": "$2.50", "evidence": None, "choice": None},      # not in text -> ignore
+        {"path": "status", "quote": "paid", "evidence": None, "choice": 0},
+        {"path": "po", "quote": None, "evidence": None, "choice": None},          # absent -> null
+    ]}
+
+    class FakeMessages:
+        def create(self, **kw):
+            assert kw["output_config"]["format"]["type"] == "json_schema"
+            return SimpleNamespace(stop_reason="end_turn",
+                                   content=[SimpleNamespace(type="text", text=_json.dumps(answer))])
+
+    client = SimpleNamespace(beta=SimpleNamespace(messages=FakeMessages()))
+    rec, stats = label_record(client, {"text": text, "schema": schema})
+    tb = text.encode()
+    assert tb[slice(*rec["labels"]["vendor"]["span"])] == b"ACME Corp"
+    assert tb[slice(*rec["labels"]["total"]["span"])] == b"$12.50"
+    assert rec["labels"]["tax"] == {"ignore": True}
+    assert rec["labels"]["status"] == {"choice": "paid"}
+    assert rec["labels"]["po"] is None
+    assert stats == {"span": 2, "choice": 1, "null": 1, "ignored": 1}
+    e = encode_example(rec, Config.tiny())  # ignored leaf excluded from the loss
+    assert len(e.span_leaves) + len(e.choice_leaves) == 4

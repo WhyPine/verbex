@@ -172,19 +172,27 @@ class Exporter:
         self.linear("choice_q", m.choice_q, ob["fn"], ob["cq"])
         self.linear("cand_in", m.cand_in, s_local, ob["ci"])
 
-        nw = m.null_w.detach().double().cpu()
-        s_nw = float(nw.abs().max().clamp(min=1e-12)) / 127.0
-        w.t("null.w", "i8", torch.clamp(torch.round(nw / s_nw), -127, 127).to(torch.int64).numpy())
-        w.s("null.bias", round(float(m.null_b) / (s_nw * ob["fn"])))
-        nm, ns = to_fixed(s_nw * ob["fn"] * LOGIT_RES)
-        w.s("null.mult", nm)
-        w.s("null.shift", ns)
+        for name, nw_p, nb_p in (("null", m.null_w, m.null_b), ("null_c", m.null_c_w, m.null_c_b)):
+            nw = nw_p.detach().double().cpu()
+            s_nw = float(nw.abs().max().clamp(min=1e-12)) / 127.0
+            w.t(f"{name}.w", "i8", torch.clamp(torch.round(nw / s_nw), -127, 127).to(torch.int64).numpy())
+            w.s(f"{name}.bias", round(float(nb_p) / (s_nw * ob["fn"])))
+            nm, ns = to_fixed(s_nw * ob["fn"] * LOGIT_RES)
+            w.s(f"{name}.mult", nm)
+            w.s(f"{name}.shift", ns)
         sm, ss = to_fixed(ob["se"] * ob["bn"] * LOGIT_RES)
         w.s("span.mult", sm)
         w.s("span.shift", ss)
-        cm, cs = to_fixed(ob["cq"] * ob["ci"] * LOGIT_RES)
+        # Choice logits carry the model's 1/sqrt(dim) scaling.
+        cm, cs = to_fixed(ob["cq"] * ob["ci"] * LOGIT_RES / math.sqrt(c.d_model))
         w.s("choice.mult", cm)
         w.s("choice.shift", cs)
+        self.linear("ground_c", m.ground_c, ob["ci"], ob["gc"])
+        self.linear("ground_f", m.ground_f, ob["fn"], ob["gf"])
+        self.add("ground_add", ob["gc"], ob["gf"], ob["g"])
+        gm, gs = to_fixed(ob["g"] * ob["bn"] * LOGIT_RES / math.sqrt(c.d_local))
+        w.s("ground.mult", gm)
+        w.s("ground.shift", gs)
         w.t("margins", "i32", np.array(list(margins)))
         w.t("exp_lut", "u32", np.array([round(2**16 * math.exp(-k / LOGIT_RES)) for k in range(256)]))
         return w

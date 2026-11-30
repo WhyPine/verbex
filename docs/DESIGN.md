@@ -102,8 +102,8 @@ Trailing spaces therefore attach to the patch before them, each punctuation byte
 | Byte refine | `byte' = byte + Proj_{d→d_local}(patch_state[patch_of(byte)])` | — |
 | Field encoder | Query bytes go through the shared local encoder and are mean-pooled into one field vector. Then `L_f` cross-attention layers run, where the field attends to the patch states. | 4 layers |
 | Span head | `start_i = ⟨W_s f, byte'_i⟩`, `end_i = ⟨W_e f, byte'_i⟩` (W_s, W_e: d→d_local); the best (s, e) is chosen with s ≤ e < s + L_max | L_max = 256 |
-| Choice head | `score_k = ⟨W_c f, pool(candidate_k)⟩` | — |
-| Null head | `null = ⟨w_n, f⟩ + b_n` | — |
+| Choice head | `score_k = ⟨W_c f, c_k⟩/√d + max_i ⟨G_c c_k + G_f f, byte'_i⟩/√d_local`, with `c_k = pool(candidate_k)`. The second term **grounds** the choice: it is high only if something in the text matches the candidate, the choice counterpart of pointing at a span. | — |
+| Null heads | `null = ⟨w_n, f⟩ + b_n` for spans; a separate `null_c` for choices. Span and choice logits live on very different scales, so one shared null head could not serve both (see §11). | — |
 
 About 50M parameters in the global and field transformers, plus about 25M in the hash-embedding tables (int8, about 75 MB on disk). The hash tables can be shrunk or pruned for edge targets.
 
@@ -187,11 +187,19 @@ Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
 
 1. **Byte pretraining.** Train the local encoder plus the global encoder as a masked-span denoiser over bytes: FineWeb-Edu text plus synthetic OCR-noise variants plus forms, receipts and tables rendered to text. Encoder-only pretraining at about 100M parameters is cheap compared with LLM pretraining.
 2. **Extraction data by distillation.**
-   - A frontier LLM labels about 50–200k documents across varied schemas, and must quote the evidence for each value.
-   - Each label is aligned to a byte span with `align.py`. Exact match comes first, and the evidence quote is used to break ties between multiple occurrences. Labels that cannot be aligned are **dropped**, not fuzz-matched, so the model never learns to point at something that is not there.
+   - **Teacher labeling** (`teacher.py`, implemented): Claude labels about 50–200k documents across varied schemas. For each leaf of the engine's compiled plan it returns a verbatim quote plus a unique evidence quote, using structured outputs, so the response is always parseable JSON. Server-side refusal fallback is on. The script resumes from the last labeled input line.
+   - Each label is aligned to a byte span with `align.py`. Exact match comes first, and the evidence quote is used to break ties between multiple occurrences. A label that cannot be aligned, or a typed quote the engine cannot normalize, becomes `{"ignore": true}`. That leaf is excluded from the loss, neither fuzz-matched nor turned into null. The model never learns to point at text that isn't there, and never learns to abstain on a value that may be present.
    - Include public sets: CORD, SROIE, FUNSD (converted), and CrossNER / Pile-NER as schemas over entity lists.
    - **At least 30% of leaves are null on purpose.** Schemas are augmented with fields that are absent from the document. This is the PhantomFill fix: abstention is trained in, not prompted.
    - Augment with schema paraphrases (renamed keys, rewritten descriptions, shuffled field order) and byte-level OCR noise.
+2b. **Synthetic multi-domain data** (`synth.py`, implemented): a procedural generator for controlled experiments before teacher data exists.
+   - Five domains: invoice, contact, event, shipment, and job (held out).
+   - Schema-key synonyms, varied date and number formats, form, prose and compact layouts.
+   - About 25% of fields are absent and labeled null.
+   - Same-kind distractors, such as "Subtotal" next to "Total".
+   - Arrays, enums and booleans.
+   
+   Spans are recorded while the text is built, so they are exact by construction. A test checks that every label normalizes cleanly in the engine.
 3. **Quantization-aware training.** Fake-quant int8 runs in the PyTorch model, and the training-time patching is the exact patching used at inference.
 4. **Export** (`export.py`) computes the scales, multipliers and lookup tables and writes the `.vbx` file.
 5. **Calibration** (`calibrate.py`). The null margins are tuned per kind on held-out data using the **integer engine** through the Python binding, not the float model. `Extractor::leaf_scores` reports each leaf's best candidate, its raw lead over null, and the exact value the engine would emit. For each kind, calibration picks the lowest integer margin whose emitted values reach the target precision, and writes it into the `.vbx`.
@@ -237,7 +245,39 @@ Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
 
 ---
 
-## 11. Repository map
+## 11. Experiment log
+
+All runs: `small` config (about 2.8M parameters including hash tables), 3,000 steps × 8 documents, QAT from step 2,100, trained on `synth.py` domains invoice, contact, event and shipment. Evaluation runs on the **integer engine** with 400 held-out documents in-domain and 400 from the never-seen `job` domain. Metrics are those defined in §9.
+
+**E1: shared null head, ungrounded choices (engine 0.2.0).** Float/integer decision agreement was 0.966. Ungrounded rate 0.0, and outputs were thread-invariant.
+
+| Data | P | R | F1 | Fabrication | Span F1 (date / int / number / string) | Choice F1 (enum / bool) |
+|---|---|---|---|---|---|---|
+| In-domain | 0.87 | 0.80 | 0.83 | 6.2% | 0.996 / 0.93 / 0.90 / 0.89 | **0.00 / 0.49** |
+| Held-out `job` | 0.80 | 0.45 | 0.58 | 10.7% | 0.99 / 0.25 / 0.05 / 0.79 | 0.00 / 0.21 |
+
+Diagnosis: span extraction learns well, but the choice head stayed at chance (choice cross-entropy 1.34). Float and integer agreed, so the integer conversion was not at fault. On an isolated task the choice head could learn, but its unscaled dot-product logits reached about 25 and the loss spiked. In the mixed-task run it never converged. Booleans fabricated 95% of the time on absent fields.
+
+Fix (E2): scale choice logits by 1/√d, give choices their own null head, and add the grounding term above. In a 600-step probe, choice cross-entropy then fell steadily, from 1.76 to 0.90, where E1 was still at 1.34 after 3,000 steps.
+
+**E2: grounded choices plus a separate choice null head (engine 0.2.0, current).** Float/integer decision agreement was 0.974. Ungrounded rate 0.0, and outputs were thread-invariant.
+
+| Data | P | R | F1 | Fabrication | Span F1 (date / int / number / string) | Choice F1 (enum / bool) |
+|---|---|---|---|---|---|---|
+| In-domain | 0.93 | 0.87 | **0.90** | **0.45%** | 0.998 / 0.93 / 0.90 / 0.90 | 0.56 / **1.00** |
+| Held-out `job` | 0.81 | 0.41 | 0.54 | 7.1% | 0.998 / 0.11 / 0.07 / 0.75 | 0.02 / 0.03 |
+
+Compared with E1:
+- Booleans went from F1 0.49, with 95% fabrication on absent fields, to F1 1.00 with 0% fabrication.
+- Overall in-domain fabrication fell 14×, from 6.2% to 0.45%.
+- Enums went from never emitted to F1 0.56: precision 0.82, recall 0.42, so they are still under-recalled.
+- Span fields were unchanged.
+
+Out of domain, choices do not transfer at all yet, because the `job` enum values and boolean phrasings never appear in training.
+
+Zero-shot transfer to `job` is good for dates and strings, which share surface forms with the training domains, and poor for numbers and integers (`salary_min`, `years_experience`). The model has learned key-specific number cues rather than schema semantics. Schema-description diversity and teacher data are the expected remedies, and they are the next research step.
+
+## 12. Repository map
 
 ```text
 verbex/

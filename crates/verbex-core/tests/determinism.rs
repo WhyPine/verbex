@@ -13,7 +13,7 @@ use verbex_core::{Config, Extractor};
 
 /// Pinned on engine 0.2.0. Verified identical on x86_64-pc-windows-msvc (debug,
 /// release, target-cpu=native), i686-pc-windows-msvc and wasm32-wasip1 (Node WASI).
-const GOLDEN: &str = "9dd25cca6949642a7133469a050e48b5089e9297d40257651feb0b3ff4fa2a21";
+const GOLDEN: &str = "5b1179fc584a5a56b5a1e8e3047d5a4a0c990d275eecadee597f8c0ac34a238d";
 
 fn suite() -> Vec<(String, serde_json::Value)> {
     // Embedded at compile time so the test runs without a filesystem (WASI, embedded).
@@ -43,7 +43,7 @@ fn golden_suite_digest() {
 
 /// Same suite with tiny windows, so long-document windowing and merging are
 /// covered by the cross-platform check too.
-const GOLDEN_WINDOWED: &str = "f0b32e2541a49a6c457ffe4dca7174f4f835d901f967a05d875ad4638dcf8769";
+const GOLDEN_WINDOWED: &str = "b538923f67ad62076c345a70fb4d7756fac416a23aa74395dda6bd074406769c";
 
 #[test]
 fn golden_windowed_digest() {
