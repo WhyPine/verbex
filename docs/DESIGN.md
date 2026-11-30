@@ -328,7 +328,21 @@ Calibration learned on invented schemas transfers as abstention control: out-of-
 | E5 (pretrained) | in-domain | 0.93 | 0.90 | **0.92** | 1.0% | 0.99 / 0.92 / 0.90 / 0.91 / 0.79 / 0.99 |
 | E5 (pretrained) | held-out `job` | 0.90 | 0.67 | **0.77** | **4.6%** | 0.99 / 0.83 / 0.68 / 0.82 / 0.61 / 0.45 |
 
-E4g reproduces E4 (job F1 0.74, fabrication 15.6% vs 15.8%), so the GPU rerun is a fair baseline. Pretraining's main effect is on out-of-domain abstention: fabrication on the unseen `job` schema falls from 15.6% to 4.6% (3.4×) with no calibration at all, while job F1 rises from 0.74 to 0.77 (precision 0.78 → 0.90, recall 0.70 → 0.67). Uncalibrated E5 is close to calibrated E4 on fabrication (4.6% vs 3.0%) at twice the F1 (0.77 vs 0.37). Enums improve both in-domain (0.75 → 0.79) and out of domain (0.27 → 0.61); booleans and numbers out of domain get worse (0.66 → 0.45, 0.76 → 0.68). Caveats: one seed per arm, one shard of pretraining text, and the fine-tuning recipe was tuned for scratch training. Next: calibrate E5, multiple seeds, and longer pretraining.
+E4g reproduces E4 (job F1 0.74, fabrication 15.6% vs 15.8%), so the GPU rerun is a fair baseline. Pretraining's main effect is on out-of-domain abstention: fabrication on the unseen `job` schema falls from 15.6% to 4.6% (3.4×) with no calibration at all, while job F1 rises from 0.74 to 0.77 (precision 0.78 → 0.90, recall 0.70 → 0.67). Uncalibrated E5 is close to calibrated E4 on fabrication (4.6% vs 3.0%) at twice the F1 (0.77 vs 0.37). Enums improve both in-domain (0.75 → 0.79) and out of domain (0.27 → 0.61); booleans and numbers out of domain get worse (0.66 → 0.45, 0.76 → 0.68). Caveats: one seed per arm, one shard of pretraining text, and the fine-tuning recipe was tuned for scratch training.
+
+**E5 + calibration** (`training/scripts/calibrate_runs.py`). Both models are calibrated as E4 was: margins are fitted on 600 invented-schema documents, never on `job`. The "×s" rows multiply the precision-0.95 margins by s, which sweeps the dial between the uncalibrated and fully calibrated models.
+
+| Margins | E4g job F1 | E4g job fabrication | E5 job F1 | E5 job fabrication | E4g / E5 in-domain F1 |
+|---|---|---|---|---|---|
+| 0 (uncalibrated) | 0.74 | 15.6% | **0.77** | 4.6% | 0.90 / 0.92 |
+| 0.95 target ×0.1 | 0.74 | 9.4% | **0.75** | **2.8%** | 0.90 / 0.92 |
+| 0.95 target ×0.25 | 0.71 | 6.2% | **0.71** | **1.9%** | 0.90 / 0.92 |
+| 0.95 target ×0.5 | 0.58 | 4.5% | **0.62** | **0.9%** | 0.90 / 0.92 |
+| Precision target 0.95 (0.98 is identical) | 0.39 | 0.9% | **0.43** | **0.4%** | 0.87 / 0.91 |
+
+At every margin setting, the pretrained model is at least as good on job F1 and fabricates 2–5× less. For a fixed fabrication budget the gap is large: at about 4.5% job fabrication, E4g needs half-strength margins and reaches F1 0.58, while uncalibrated E5 reaches 0.77. E5's calibrated margins are also about half the size of E4g's (e.g. string 57 vs 113), so its null decisions are better separated. In-domain, E5 at full calibration keeps F1 0.91 with zero fabrication, against E4g's 0.87.
+
+The full precision target still costs too much recall on unfamiliar schemas (0.27). Invented schemas are harder than a real schema such as `job`, so margins fitted on them are too strict there. A deployment that knows its schema should calibrate on a small labelled sample of that schema; the ×0.1 setting is a reasonable zero-shot default. Next: multiple seeds, longer pretraining, and teacher-labelled real data.
 
 ## 12. Repository map
 
