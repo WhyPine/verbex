@@ -138,6 +138,40 @@ TOY_SCHEMA = {
 }
 
 
+def augment_enums(rec: dict, rng: random.Random, vocab: list[str], p: float = 0.75) -> dict:
+    """Returns a copy of `rec` whose top-level enum option lists are perturbed.
+
+    Real datasets (MultiWOZ) reuse one small option vocabulary per slot, so a
+    choice head can memorize "this key -> these values" instead of reading the
+    options. With probability `p` per enum property, the options are shuffled,
+    subset (the gold value is always kept) and padded with distractor words
+    from `vocab`. The gold label is unchanged, so it stays grounded in the text.
+    """
+    props = rec.get("schema", {}).get("properties", {})
+    if not any("enum" in s for s in props.values()):
+        return rec
+    labels = rec.get("labels", {})
+    new_props = {}
+    for key, s in props.items():
+        if "enum" not in s or rng.random() >= p:
+            new_props[key] = s
+            continue
+        lab = labels.get(key)
+        gold = lab.get("choice") if isinstance(lab, dict) else None
+        opts = list(s["enum"])
+        if len(opts) > 2 and rng.random() < 0.5:
+            rest = [o for o in opts if o != gold]
+            keep = rng.randint(1 if gold in opts else 2, len(rest))
+            opts = ([gold] if gold in opts else []) + rng.sample(rest, keep)
+        if rng.random() < 0.5:
+            have = {o.lower() for o in opts if isinstance(o, str)}
+            extra = [w for w in rng.sample(vocab, min(len(vocab), 6)) if w.lower() not in have]
+            opts += extra[: rng.randint(1, 3)]
+        rng.shuffle(opts)
+        new_props[key] = {**s, "enum": opts}
+    return {**rec, "schema": {**rec["schema"], "properties": new_props}}
+
+
 def toy_example(rng: random.Random) -> dict:
     """A small 'customer note' with some fields randomly absent (labelled null)."""
     name = f"{rng.choice(_FIRST)} {rng.choice(_LAST)}"

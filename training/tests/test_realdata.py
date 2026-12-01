@@ -77,3 +77,36 @@ def test_multiwoz_null_enum_keep_drops_absent_categorical_slots(tmp_path):
     assert "hotel-parking" not in first["schema"]["properties"]  # absent categorical slot dropped
     assert first["labels"]["hotel-name"] is None  # absent free-text slots are kept
     assert first["labels"]["hotel-area"] == {"choice": "north"}
+
+
+def test_augment_enums_keeps_gold_and_compiles():
+    import json
+    import random
+
+    from verbex_train.data import augment_enums, compile_plan
+    from verbex_train.synth import VOCAB
+
+    rec = {
+        "text": "a cheap place in the north",
+        "schema": {"type": "object", "properties": {
+            "price": {"type": "string", "enum": ["cheap", "moderate", "expensive"]},
+            "area": {"type": "string", "enum": ["centre", "east", "north", "south", "west"]},
+            "name": {"type": "string"},
+        }},
+        "labels": {"price": {"choice": "cheap"}, "area": None, "name": None},
+    }
+    before = json.dumps(rec, sort_keys=True)
+    rng = random.Random(3)
+    changed = 0
+    for _ in range(200):
+        out = augment_enums(rec, rng, VOCAB, 1.0)
+        price = out["schema"]["properties"]["price"]["enum"]
+        area = out["schema"]["properties"]["area"]["enum"]
+        assert "cheap" in price and len(area) >= 2
+        assert len(set(price)) == len(price) and len(set(area)) == len(area)
+        assert out["labels"] == rec["labels"] and out["schema"]["properties"]["name"] == {"type": "string"}
+        changed += price != ["cheap", "moderate", "expensive"]
+        compile_plan(out["schema"])
+    assert changed > 100
+    assert json.dumps(rec, sort_keys=True) == before  # input not mutated
+    assert augment_enums(rec, random.Random(0), VOCAB, 0.0)["schema"] == rec["schema"]

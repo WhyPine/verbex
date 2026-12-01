@@ -147,6 +147,9 @@ def main(argv=None):
     ap.add_argument("--ckpt-every", type=int, default=500,
                     help="save <out>.ckpt every N steps (0 = never); rerun the same command with --resume to continue")
     ap.add_argument("--resume", action="store_true", help="continue from <out>.ckpt if it exists")
+    ap.add_argument("--enum-aug", type=float, default=0.0,
+                    help="with --synth and --data: per-property probability of perturbing a --data record's enum "
+                         "options (shuffle, subset, distractors); see data.augment_enums")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -176,9 +179,13 @@ def main(argv=None):
 
         synth_sample = mixed_sampler(args.seed, TRAIN_DOMAINS, args.random_frac)
         if real:
+            from .data import augment_enums
+            from .synth import VOCAB
+
             def sample():
                 if rng.random() < args.data_frac:
-                    return rng.choice(rng.choice(real))
+                    rec = rng.choice(rng.choice(real))
+                    return augment_enums(rec, rng, VOCAB, args.enum_aug) if args.enum_aug > 0 else rec
                 return synth_sample()
         else:
             sample = synth_sample
