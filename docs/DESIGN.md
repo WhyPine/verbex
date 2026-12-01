@@ -415,6 +415,22 @@ Next: drop SQuAD as training data (keep its unanswerable questions as an abstent
 
 Next: fix the enum regression without losing MultiWOZ. Candidates are down-sampling MultiWOZ's absent categorical slots toward the synthetic null rate, capping enum leaves per MultiWOZ document, and raising the share of invented-schema enums.
 
+**E9: rebalanced MultiWOZ nulls, medium, pretrained.** The E8 recipe, but the MultiWOZ training set was regenerated with `realdata.py --null-enum-keep 0.33`. Absent categorical slots are dropped from the schema two times out of three, so 25% of MultiWOZ enum labels are null (matching synth) instead of 51%. One seed, run straight through.
+
+| Run | Synth in-domain F1 / fab. | Job F1 / fab. | Job enum P / R / F1 / fab. | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|
+| E6 | 0.94 / 2.0% | **0.76** / 10.0% | 0.97 / 0.39 / **0.56** / 0% | 0.08 / 52% | pass |
+| E8 | 0.94 / **0.5%** | 0.72 / **6.2%** | 0.33 / 0.00 / 0.01 / 0% | **0.88** / **6.3%** | 0.976 |
+| E9 | **0.95** / 2.9% | 0.72 / 11.5% | 0.51 / 0.11 / 0.18 / 11.5% | 0.80 / 16.7% | 0.982 |
+
+1. **The null rate is only a small part of the enum problem.** Job enum F1 recovers from 0.01 to 0.18, far short of E6's 0.56, and the recovered answers are poor: enum precision is 0.51, and enum fabrication rises from 0% to 11.5%. The model has become less willing to abstain, but no better at choosing among unfamiliar options. The fixed MultiWOZ value vocabulary, not the null rate, is the more likely main cause.
+2. **It costs MultiWOZ.** F1 falls from 0.88 to 0.80 and fabrication rises from 6.3% to 16.7%. The test set keeps the original 51% null rate, so a model trained to expect fewer absent slots answers more of them wrongly. Rebalancing the training prior moves the test-time abstention rate along with it.
+3. **Calibration does not rescue it.** At margin scale ×0.1, job F1 is 0.71 at 10.3% fabrication (E8: 0.71 at 5.1%).
+
+Verdict: E9 is worse than E8 overall and is not adopted. `--null-enum-keep` stays in `realdata.py` with a default of 1.0, which leaves the converter's output unchanged.
+
+Next: attack the fixed vocabulary directly. During training, rename and shuffle MultiWOZ enum options per document, for example by mapping `"cheap"/"moderate"/"expensive"` to synonyms or arbitrary labels that still occur in the text, so the choice head has to read the options instead of memorizing them. Also raise the share of invented-schema enums in the synthetic half.
+
 ## 12. Repository map
 
 ```text
