@@ -372,6 +372,33 @@ The seed-0 fabrication gap was partly luck. Uncalibrated, E5-s1 fabricates 10.1%
 
 **Reading across E4–E6:** pretraining reliably improves zero-shot recall and F1. Its effect on the fabrication/recall frontier is within seed noise at both sizes. The out-of-domain ceiling now looks set by the fine-tuning data (one synthetic generator plus invented schemas), not by encoder capacity or pretraining. The next lever is data: teacher-labelled real documents (§8.2), which also give a calibration set that looks like deployment. More seeds per arm would tighten the frontier comparison.
 
+**E7: human-annotated real data** (`realdata.py`). Two public datasets are converted, using only human labels. Every span label must equal the annotated value byte for byte; anything that cannot be located that way is an ignore label.
+- **SQuAD 2.0** (CC BY-SA 4.0): each paragraph is a document, its questions are field descriptions, and the adversarial unanswerable questions become null labels. That gives 25.9k training documents, 82.6k spans and 43.5k nulls.
+- **MultiWOZ 2.2** (CC BY 4.0): the dialogue up to a user turn is the document, and the annotated dialogue state gives the labels. Categorical slots become enum choices with canonical values, and free-text slots become their annotated span. That gives 21.3k training documents, 35k spans, 81k choices and 128k nulls.
+
+*Zero-shot baseline* (synth-only models on 400 SQuAD-dev / MultiWOZ-test documents):
+
+| Model | SQuAD F1 | SQuAD fab. | MultiWOZ F1 | MultiWOZ fab. |
+|---|---|---|---|---|
+| E4g (small, scratch) | 0.00 | 0.6% | 0.10 | 46% |
+| E5 (small, pretrained) | 0.00 | 1.6% | 0.09 | 65% |
+| E6 (medium, pretrained) | 0.00 | 3.5% | 0.08 | 52% |
+
+The synthetic curriculum does not transfer to real text at all: dialogue state fabricates on half of the absent slots.
+
+*E7 / E7g:* the E5 recipe (small, 8,000 steps), with half the training documents drawn from SQuAD + MultiWOZ (equal odds) and half from synth.
+
+| Run | Synth in-domain F1 / fab. | Job F1 / fab. | SQuAD F1 / fab. | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|
+| E7g (scratch) | 0.79 / 6.7% | 0.68 / 13.5% | 0.03 / 3.7% | **0.55** / 12.3% | 0.938 (fails 0.95) |
+| E7 (pretrained) | 0.84 / 6.1% | 0.62 / 20.7% | 0.03 / 4.1% | 0.49 / 12.9% | 0.943 (fails 0.95) |
+
+1. **MultiWOZ is learnable:** F1 rises from 0.09 to 0.49–0.55, and fabrication falls from about 50% to 12%.
+2. **SQuAD is not learned at this scale:** recall is 0.02, so the model almost always abstains. SQuAD questions need reasoning over the passage ("what did X do after Y?"). Our span head scores bytes against a *single field vector* over a *field-independent* document encoding (the caching design of §4.3). That is a late-interaction reader, the weakest family on SQuAD, and here it is also 2.7M parameters. Schema extraction ("price range", "arrival time") fits this design; open-question QA does not.
+3. **The mix costs synthetic accuracy** (in-domain 0.92 → 0.84), and both runs fail the export agreement check. With half the steps going to real data and a quarter to an unlearned task, the model is under-trained, as in E3.
+
+Next: drop SQuAD as training data (keep its unanswerable questions as an abstention probe), train on MultiWOZ + synth for longer, and use the medium config.
+
 ## 12. Repository map
 
 ```text

@@ -58,6 +58,8 @@ def loss_fn(model: VerbexModel, e: Encoded, dev, parts: dict | None = None) -> t
             losses.append(ce[None])
             if parts is not None:
                 parts.setdefault("choice", []).append(float(ce))
+    if not losses:  # every leaf is an ignore label
+        return null.sum() * 0.0
     return torch.cat(losses).mean()
 
 
@@ -121,7 +123,11 @@ def evaluate_engine(model_bytes: bytes, records: list[dict]) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="tiny", help="tiny | small | medium | base | path to JSON")
-    ap.add_argument("--data", help="training JSONL")
+    ap.add_argument("--data", nargs="+", help="training JSONL file(s); with several, each file is drawn equally often")
+    ap.add_argument("--data-frac", type=float, default=0.5,
+                    help="with --synth and --data: probability that a training document comes from --data")
+    ap.add_argument("--eval-data", action="append", default=[], metavar="NAME=PATH",
+                    help="extra held-out JSONL to report (first --eval records), e.g. squad=../data/real/squad_dev.jsonl")
     ap.add_argument("--toy", action="store_true", help="train on synthetic toy data")
     ap.add_argument("--random-frac", type=float, default=0.0,
                     help="with --synth: fraction of training documents over randomly invented schemas")
@@ -160,17 +166,25 @@ def main(argv=None):
         model.load_state_dict(loaded, strict=False)
         print(f"initialized {len(loaded)}/{len(own)} tensors from {args.init}")
 
+    real = [[json.loads(l) for l in open(p, encoding="utf-8") if l.strip()] for p in (args.data or [])]
     if args.synth:
         from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, mixed_sampler
 
-        sample = mixed_sampler(args.seed, TRAIN_DOMAINS, args.random_frac)
+        synth_sample = mixed_sampler(args.seed, TRAIN_DOMAINS, args.random_frac)
+        if real:
+            def sample():
+                if rng.random() < args.data_frac:
+                    return rng.choice(rng.choice(real))
+                return synth_sample()
+        else:
+            sample = synth_sample
         held = dataset(args.eval, 10_000 + args.seed, TRAIN_DOMAINS)
     elif args.toy:
         sample = lambda: toy_example(rng)  # noqa: E731
         held_rng = random.Random(10_000 + args.seed)
         held = [toy_example(held_rng) for _ in range(args.eval)]
     else:
-        recs = [json.loads(l) for l in open(args.data, encoding="utf-8") if l.strip()]
+        recs = [r for f in real for r in f]
         rng.shuffle(recs)
         held, train = recs[: args.eval], recs[args.eval :]
         sample = lambda: rng.choice(train)  # noqa: E731
@@ -201,7 +215,7 @@ def main(argv=None):
 
     model.eval()
     torch.save({"config": c.to_dict(), "state": model.state_dict(), "qat": model.qat}, args.out + ".pt")
-    data = export(model, args.out, meta={"trained_on": "synth" if args.synth else "toy" if args.toy else args.data, "steps": args.steps})
+    data = export(model, args.out, meta={"trained_on": ("synth" if args.synth else "toy" if args.toy else "") + (" + " + ",".join(args.data) if args.data else ""), "steps": args.steps})
     print(f"exported {args.out} ({len(data) / 1e6:.2f} MB)")
 
     # Float vs integer agreement and engine accuracy on held-out data.
@@ -230,6 +244,10 @@ def main(argv=None):
 
         report = {"in_domain": evaluate(data, held),
                   "heldout_domain_job": evaluate(data, dataset(args.eval, 20_000 + args.seed, HELDOUT_DOMAINS))}
+        for spec in args.eval_data:
+            name, path = spec.split("=", 1)
+            recs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()][: args.eval]
+            report[name] = evaluate(data, recs, check_threads=0)
         print(json.dumps(report, indent=1))
         with open(args.out + ".eval.json", "w") as f:
             json.dump(report, f, indent=1)
