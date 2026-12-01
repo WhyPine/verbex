@@ -14,6 +14,8 @@ dependencies = ["torch>=2.2", "numpy>=1.26"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+# Real-data converters (realdata.py): SQuAD ships as parquet.
+real = ["pyarrow>=14"]
 
 [tool.setuptools.packages.find]
 include = ["verbex_train*"]

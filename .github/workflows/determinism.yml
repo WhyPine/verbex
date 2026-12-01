@@ -53,7 +53,7 @@ jobs:
         with: { python-version: "3.12" }
       - run: |
           python -m venv .venv && . .venv/bin/activate
-          pip install maturin pytest numpy pydantic
+          pip install maturin pytest numpy pydantic pyarrow
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           (cd crates/verbex-py && maturin develop --release)
           pip install -e training

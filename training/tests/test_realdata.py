@@ -1,7 +1,6 @@
 import json
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+import pytest
 
 from verbex_train.realdata import multiwoz, squad
 
@@ -12,6 +11,8 @@ def _span_text(rec, key):
 
 
 def test_squad_spans_are_byte_exact_and_unanswerable_is_null(tmp_path):
+    pa = pytest.importorskip("pyarrow")  # optional extra: pip install -e training[real]
+    pq = pytest.importorskip("pyarrow.parquet")
     ctx = "Zoë moved to Montréal in 1998. She founded Café Nord."
     rows = [
         {"context": ctx, "question": "Where did Zoë move?", "answers": {"text": ["Montréal"], "answer_start": [ctx.index("Montréal")]}},
