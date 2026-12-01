@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import time
 from decimal import Decimal, InvalidOperation
@@ -143,6 +144,9 @@ def main(argv=None):
     ap.add_argument("--eval", type=int, default=200)
     ap.add_argument("--min-agreement", type=float, default=0.95,
                     help="fail if the integer engine disagrees with the float model more often than this")
+    ap.add_argument("--ckpt-every", type=int, default=500,
+                    help="save <out>.ckpt every N steps (0 = never); rerun the same command with --resume to continue")
+    ap.add_argument("--resume", action="store_true", help="continue from <out>.ckpt if it exists")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -192,9 +196,29 @@ def main(argv=None):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.1)
     qat_step = int(args.steps * args.qat_from)
+    ckpt_path, start = args.out + ".ckpt", 0
+    if args.resume:
+        if os.path.exists(ckpt_path):
+            ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
+            model.load_state_dict(ck["model"])
+            opt.load_state_dict(ck["opt"])
+            sched.load_state_dict(ck["sched"])
+            rng.setstate(ck["rng"])
+            torch.set_rng_state(ck["torch_rng"].cpu())
+            start = ck["step"]
+            if start > qat_step:
+                model.set_qat(True)
+            # The synthetic generator's own stream restarts, so a resumed run is not bit-identical to an unbroken one.
+            print(f"resumed from {ckpt_path} at step {start}")
+        else:
+            print(f"no checkpoint at {ckpt_path}; starting from step 0")
     t0 = time.time()
     model.train()
-    for step in range(args.steps):
+    for step in range(start, args.steps):
+        if args.ckpt_every and step > start and step % args.ckpt_every == 0:
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                        "rng": rng.getstate(), "torch_rng": torch.get_rng_state(), "step": step}, ckpt_path + ".tmp")
+            os.replace(ckpt_path + ".tmp", ckpt_path)
         if step == qat_step:
             model.set_qat(True)
             print(f"step {step}: quantization-aware training on")
