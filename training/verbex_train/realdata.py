@@ -92,7 +92,9 @@ def _load_schema(root: str) -> dict:
     return slots
 
 
-def multiwoz(root: str, split: str, turns_per_dialogue: int = 3, seed: int = 0) -> list[dict]:
+def multiwoz(root: str, split: str, turns_per_dialogue: int = 3, seed: int = 0, null_enum_keep: float = 1.0) -> list[dict]:
+    """Dialogue-state records. `null_enum_keep` < 1 drops that share of absent categorical slots from the schema
+    (each kept with that probability) so enum leaves are not dominated by "absent" labels (DESIGN.md §11, E8)."""
     slot_info = _load_schema(root)
     dialogues = []
     for p in sorted(glob.glob(os.path.join(root, split, "dialogues_*.json"))):
@@ -142,6 +144,10 @@ def multiwoz(root: str, split: str, turns_per_dialogue: int = 3, seed: int = 0) 
                 props[key] = ({"type": "string", "enum": info["possible_values"], "description": desc} if cat
                               else {"type": "string", "description": desc})
                 vals = state.get(key)
+                if not vals and cat and null_enum_keep < 1 and rng.random() >= null_enum_keep:
+                    del props[key]
+                    stats["dropped"] = stats.get("dropped", 0) + 1
+                    continue
                 if not vals:
                     labels[key] = None
                     stats["null"] += 1
@@ -175,8 +181,10 @@ def main(argv=None):
     ap.add_argument("--split", default="train")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--null-enum-keep", type=float, default=1.0,
+                    help="multiwoz: keep each absent categorical slot with this probability (default: all)")
     args = ap.parse_args(argv)
-    recs = squad(args.src, seed=args.seed) if args.kind == "squad" else multiwoz(args.src, args.split, seed=args.seed)
+    recs = squad(args.src, seed=args.seed) if args.kind == "squad" else multiwoz(args.src, args.split, seed=args.seed, null_enum_keep=args.null_enum_keep)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         for r in recs:

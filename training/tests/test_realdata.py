@@ -51,3 +51,28 @@ def test_multiwoz_state_to_labels(tmp_path):
     assert rec["labels"]["hotel-area"] == {"choice": "centre"}  # canonical value although the text says "center"
     assert _span_text(rec, "hotel-name") == "Gonville"
     assert rec["labels"]["hotel-stars"] == {"ignore": True}  # dontcare
+
+
+def test_multiwoz_null_enum_keep_drops_absent_categorical_slots(tmp_path):
+    schema = [{"service_name": "hotel", "slots": [
+        {"name": "hotel-area", "is_categorical": True, "possible_values": ["centre", "north"], "description": "area"},
+        {"name": "hotel-parking", "is_categorical": True, "possible_values": ["yes", "no"], "description": "parking"},
+        {"name": "hotel-name", "is_categorical": False, "description": "name"}]}]
+    u = "A hotel in the north please."
+    turns = [
+        {"speaker": "USER", "utterance": u, "frames": [{"service": "hotel", "slots": [],
+            "state": {"slot_values": {"hotel-area": ["north"]}}}]},
+        {"speaker": "SYSTEM", "utterance": "Sure.", "frames": [{"service": "hotel", "slots": []}]},
+        {"speaker": "USER", "utterance": "Any with parking?", "frames": [{"service": "hotel", "slots": [],
+            "state": {"slot_values": {"hotel-area": ["north"], "hotel-parking": ["yes"], "hotel-name": ["x"]}}}]},
+    ]
+    (tmp_path / "train").mkdir()
+    (tmp_path / "schema.json").write_text(json.dumps(schema))
+    (tmp_path / "train" / "dialogues_001.json").write_text(json.dumps([{"services": ["hotel"], "turns": turns}]))
+    full = multiwoz(str(tmp_path), "train")
+    assert all("hotel-parking" in r["labels"] for r in full)
+    kept = multiwoz(str(tmp_path), "train", null_enum_keep=0.0)
+    first = next(r for r in kept if "parking" not in r["text"])
+    assert "hotel-parking" not in first["schema"]["properties"]  # absent categorical slot dropped
+    assert first["labels"]["hotel-name"] is None  # absent free-text slots are kept
+    assert first["labels"]["hotel-area"] == {"choice": "north"}
