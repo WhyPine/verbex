@@ -1,7 +1,8 @@
 //! `verbex` CLI.
 //!
 //! ```text
-//! verbex extract --model m.vbx --schema schema.json [--input doc.txt] [--data-only]
+//! verbex extract --model m.vbx --schema schema.json [--input doc.txt] [--data-only] [--strict]
+//!     --strict: exit with code 3 (output still printed) when a `required` field is null
 //! verbex spec [--config base|tiny|path.json]      # tensor spec for the exporter
 //! verbex random-model --out m.vbx [--config tiny] [--seed 0]
 //! verbex hash-suite --model m.vbx --suite tests/suite.jsonl   # determinism check
@@ -27,6 +28,20 @@ fn load_config(spec: Option<String>) -> Result<Config, String> {
     }
 }
 
+/// Exit code for `extract --strict` when required fields are missing.
+const EXIT_INCOMPLETE: u8 = 3;
+
+/// Marker carried through `run`'s error string so `main` can pick the exit code.
+struct Incomplete(String);
+
+impl From<Incomplete> for String {
+    fn from(i: Incomplete) -> String {
+        format!("{INCOMPLETE_PREFIX}{}", i.0)
+    }
+}
+
+const INCOMPLETE_PREFIX: &str = "required fields missing: ";
+
 fn run(args: Vec<String>) -> Result<(), String> {
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     match cmd {
@@ -51,6 +66,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             for w in &out.warnings {
                 eprintln!("warning: {w}");
+            }
+            if args.iter().any(|a| a == "--strict") && !out.missing_required.is_empty() {
+                return Err(Incomplete(out.missing_required.join(", ")).into());
             }
         }
         "spec" => {
@@ -126,6 +144,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.starts_with(INCOMPLETE_PREFIX) => {
+            eprintln!("incomplete: {e}");
+            ExitCode::from(EXIT_INCOMPLETE)
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE

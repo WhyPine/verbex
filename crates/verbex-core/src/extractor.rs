@@ -17,6 +17,9 @@ pub struct Extraction {
     pub data: String,
     pub provenance: Vec<Provenance>,
     pub warnings: Vec<String>,
+    /// Output paths of schema-`required` fields that are null (empty = complete).
+    /// Pipelines can route on this without parsing warning text.
+    pub missing_required: Vec<String>,
     /// SHA-256 of `data` (hex). Identical across platforms for the same inputs.
     pub output_hash: String,
     /// SHA-256 over (model, engine version, canonical schema, text): a stable
@@ -33,6 +36,8 @@ impl Extraction {
         s.push_str(&serde_json::to_string(&self.provenance).unwrap());
         s.push_str(",\"warnings\":");
         s.push_str(&serde_json::to_string(&self.warnings).unwrap());
+        s.push_str(",\"missing_required\":");
+        s.push_str(&serde_json::to_string(&self.missing_required).unwrap());
         s.push_str(",\"output_hash\":\"");
         s.push_str(&self.output_hash);
         s.push_str("\",\"run_id\":\"");
@@ -142,6 +147,7 @@ impl<P: Predictor> Extractor<P> {
             data,
             provenance: a.provenance,
             warnings,
+            missing_required: a.missing_required,
             run_id,
         })
     }

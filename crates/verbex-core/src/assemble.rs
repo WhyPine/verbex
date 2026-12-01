@@ -22,6 +22,8 @@ pub struct Assembled {
     pub data: Option<OutValue>,
     pub provenance: Vec<Provenance>,
     pub warnings: Vec<String>,
+    /// Output paths of `required` fields that came out null, in schema order.
+    pub missing_required: Vec<String>,
 }
 
 #[inline]
@@ -172,6 +174,7 @@ fn build(node: &Node, out_path: &str, cx: &mut Ctx) -> (OutValue, bool) {
                 _ => {
                     if leaf.required {
                         cx.out.warnings.push(format!("{out_path}: required field not found in input (left null)"));
+                        cx.out.missing_required.push(out_path.to_string());
                     }
                     (OutValue::Null, false)
                 }
@@ -194,12 +197,14 @@ fn build(node: &Node, out_path: &str, cx: &mut Ctx) -> (OutValue, bool) {
                 let path = format!("{out_path}[{}]", items.len());
                 let mark_p = cx.out.provenance.len();
                 let mark_w = cx.out.warnings.len();
+                let mark_r = cx.out.missing_required.len();
                 let (v, has) = build(slot, &path, cx);
                 if has {
                     items.push(v);
                 } else {
                     cx.out.provenance.truncate(mark_p);
                     cx.out.warnings.truncate(mark_w);
+                    cx.out.missing_required.truncate(mark_r);
                 }
             }
             let any = !items.is_empty();

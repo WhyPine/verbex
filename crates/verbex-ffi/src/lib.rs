@@ -68,7 +68,7 @@ pub unsafe extern "C" fn verbex_extractor_open(path: *const c_char, err: *mut *m
 
 /// Extracts from `text` (`text_len` bytes of UTF-8; need not be NUL-terminated)
 /// with a NUL-terminated JSON Schema string. Returns the result JSON
-/// `{"data":...,"provenance":[...],"warnings":[...],"output_hash":"...","run_id":"..."}`.
+/// `{"data":...,"provenance":[...],"warnings":[...],"missing_required":[...],"output_hash":"...","run_id":"..."}`.
 #[no_mangle]
 pub unsafe extern "C" fn verbex_extract(
     ex: *const VerbexExtractor,

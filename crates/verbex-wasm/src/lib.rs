@@ -26,7 +26,7 @@ impl Extractor {
     }
 
     /// Returns the full result as a JSON string:
-    /// `{data, provenance, warnings, output_hash, run_id}`.
+    /// `{data, provenance, warnings, missing_required, output_hash, run_id}`.
     pub fn extract(&self, text: &str, schema_json: &str) -> Result<String, JsError> {
         self.inner
             .extract(text, schema_json)

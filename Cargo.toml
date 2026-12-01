@@ -12,7 +12,7 @@ members = [
 default-members = ["crates/verbex-core", "crates/verbex-cli", "crates/verbex-ffi"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/WhyPine/verbex"
@@ -22,6 +22,8 @@ rust-version = "1.82"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+# Deterministic, linear-time (no backtracking): `pattern` is enforced the same on every platform.
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 
 [profile.release]
 lto = true

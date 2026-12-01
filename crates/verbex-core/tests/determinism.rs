@@ -11,9 +11,11 @@ use verbex_core::canonical::{hex, sha256};
 use verbex_core::testing::random_model_bytes;
 use verbex_core::{Config, Extractor};
 
-/// Pinned on engine 0.2.0. Verified identical on x86_64-pc-windows-msvc (debug,
-/// release, target-cpu=native), i686-pc-windows-msvc and wasm32-wasip1 (Node WASI).
-const GOLDEN: &str = "5b1179fc584a5a56b5a1e8e3047d5a4a0c990d275eecadee597f8c0ac34a238d";
+/// Pinned on engine 0.3.0 (result gains `missing_required`; suite gains a `pattern`/`required`
+/// case). With that key removed, the original 12 cases reproduce the 0.2.0 digest exactly.
+/// 0.2.0 was verified identical on x86_64-pc-windows-msvc (debug, release, target-cpu=native),
+/// i686-pc-windows-msvc and wasm32-wasip1 (Node WASI); CI re-checks 0.3.0 on its matrix.
+const GOLDEN: &str = "a52f56894c1cf7986b4c6a3bf32674b3cc17f9e40740e5b8d62dda5fcbbad730";
 
 fn suite() -> Vec<(String, serde_json::Value)> {
     // Embedded at compile time so the test runs without a filesystem (WASI, embedded).
@@ -43,7 +45,7 @@ fn golden_suite_digest() {
 
 /// Same suite with tiny windows, so long-document windowing and merging are
 /// covered by the cross-platform check too.
-const GOLDEN_WINDOWED: &str = "b538923f67ad62076c345a70fb4d7756fac416a23aa74395dda6bd074406769c";
+const GOLDEN_WINDOWED: &str = "add6b70599c8f68f254c181ce031cbc23181b8dfaff0058a96ccfd614160c798";
 
 #[test]
 fn golden_windowed_digest() {

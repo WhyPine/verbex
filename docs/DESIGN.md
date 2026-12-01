@@ -175,15 +175,16 @@ Supported:
 
 Enforced exactly after normalization (`schema::Constraints`):
 - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (both the draft 2020-12 numeric form and the draft-4 boolean form) on numbers and integers. Comparison is exact decimal comparison on the normalized string, with no float, so `1000.00` against `maximum: 1000` is decided exactly.
-- `minLength` and `maxLength` on strings, counted in Unicode characters.
+- `minLength` and `maxLength` on strings (and dates, after ISO normalization), counted in Unicode characters.
+- `pattern` on strings and dates, matched against the normalized value. It is an unanchored search, as in JSON Schema; anchor with `^…$`. The regex dialect is Rust `regex`, which is linear-time and has no backtracking, so it is deterministic and safe against hostile schemas. A compiled-size cap of 1 MiB applies. Look-around and back-references are not in that dialect, so a pattern using them is a compile-time error, not a silently ignored constraint. One difference from ECMA-262: `\d`, `\w` and `\s` are Unicode-aware, so `\d` also matches non-ASCII digits. Use `[0-9]` for ASCII-only.
 
 A violating value becomes null, with a warning naming the keyword.
 
 Accepted but not enforced, each with a compile-time warning: `multipleOf`, `minItems`, `uniqueItems`.
 
-Ignored on purpose: `required`. Every field can be null (G4). A required field that comes out null is reported in `warnings`, and is never filled in.
+`required` never fills a value in: every field can be null (G4). A required field that comes out null is reported in `warnings`, and its output path is listed in the result's `missing_required` array (in schema order; empty means complete). An absent array slot reports nothing. Pipelines route on `missing_required`; `verbex extract --strict` exits with code 3 when it is non-empty.
 
-Rejected loudly: everything else, including `patternProperties`, `additionalProperties: {schema}`, recursive `$ref`, tuples and `allOf`. Plug-and-play means failing at compile time, not silently giving a different meaning.
+Rejected loudly: everything else, including `not`, `const`, `patternProperties`, `additionalProperties: {schema}`, recursive `$ref`, tuples and `allOf`. Plug-and-play means failing at compile time, not silently giving a different meaning.
 
 Nesting depth is limited to 4. Arrays of arrays are rejected in v0.
 

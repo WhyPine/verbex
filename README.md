@@ -10,7 +10,7 @@ Verbex is a small, tokenizer-free (byte-level) model plus an integer-only engine
 
 It doesn't chat, follow instructions or summarize. If a value isn't written in the text, the field comes back `null`.
 
-> **Status:** v0.2. The engine, schema compiler, bindings, long-document windowing, abstention calibration and the training/export pipeline all work end to end. **No production model has been trained yet**, so the only models are random test models and a toy model trained on synthetic data. See [docs/DESIGN.md](docs/DESIGN.md).
+> **Status:** v0.3. The engine, schema compiler, bindings, long-document windowing, abstention calibration and the training/export pipeline all work end to end. **No production model has been trained yet**, so the only models are random test models and a toy model trained on synthetic data. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use it
 
@@ -54,7 +54,25 @@ let ex = verbex_core::Extractor::from_file("verbex-base.vbx")?;
 let out = ex.extract(text, schema_json)?;
 ```
 
-Schemas can be JSON Schema (a documented subset), Pydantic v2 models, or Zod (via `zod-to-json-schema`). Anything the schema compiler doesn't support is rejected with an error instead of being silently reinterpreted. `minimum`/`maximum` and `minLength`/`maxLength` are enforced exactly: a violating value becomes `null`, with a warning.
+Schemas can be JSON Schema (a documented subset), Pydantic v2 models, or Zod (via `zod-to-json-schema`). Anything the schema compiler doesn't support is rejected with an error instead of being silently reinterpreted.
+
+### In pipelines
+
+Your schema is the contract. Verbex never returns a value that breaks it:
+
+- **Constraints are enforced:** `minimum`/`maximum`, `minLength`/`maxLength` and `pattern` (regex) are checked exactly. A value that fails them becomes `null`, with a warning. For example, `Field(pattern=r"^INV-\d{4}$")` means an invoice number is either well-formed or absent.
+- **Completeness is machine-readable:** `missing_required` lists the `required` fields that came out null. `result.complete` in Python is `True` when there are none, so complete records can flow straight through and the rest can go to review:
+
+```python
+r = ex.extract(email_text, Invoice)
+if r.complete:
+    post_to_erp(r.data)          # every required field present and valid
+else:
+    send_to_review(r.data, r.missing_required, r.provenance)
+```
+
+- **The CLI can gate on it:** `verbex extract --strict ...` still prints the result but exits with code **3** when required fields are missing. Shell pipelines and CI jobs can branch on that exit code.
+- **Results are reproducible:** `output_hash` is identical for identical input on every machine, and `run_id` keys a cache, so re-running a batch is idempotent.
 
 ## Performance
 

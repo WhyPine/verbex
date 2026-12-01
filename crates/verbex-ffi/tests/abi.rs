@@ -42,7 +42,7 @@ fn errors_are_reported_not_crashed() {
 
     let model = verbex_core::testing::random_model_bytes(&verbex_core::Config::tiny(), 1);
     let ex = unsafe { verbex_extractor_new(model.as_ptr(), model.len(), &mut err) };
-    let bad_schema = CString::new(r#"{"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}"#).unwrap();
+    let bad_schema = CString::new(r#"{"type":"object","properties":{"a":{"type":"string","not":{}}}}"#).unwrap();
     let out = unsafe { verbex_extract(ex, b"hi".as_ptr(), 2, bad_schema.as_ptr(), &mut err) };
     assert!(out.is_null());
     assert!(take(err).contains("unsupported keyword"));

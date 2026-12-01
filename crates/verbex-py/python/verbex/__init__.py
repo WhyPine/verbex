@@ -49,6 +49,13 @@ class Result:
     warnings: list = field(default_factory=list)
     output_hash: str = ""
     run_id: str = ""
+    missing_required: list = field(default_factory=list)
+    """Paths of schema-``required`` fields that came out null. Empty means complete."""
+
+    @property
+    def complete(self) -> bool:
+        """True when every ``required`` field was found: safe to pass on without review."""
+        return not self.missing_required
 
 
 def _schema_json(schema: SchemaLike) -> str:
@@ -84,6 +91,7 @@ class Extractor:
             warnings=raw["warnings"],
             output_hash=raw["output_hash"],
             run_id=raw["run_id"],
+            missing_required=raw.get("missing_required", []),  # absent from engines < 0.3
         )
 
     def extract_model(self, text: str, model_cls: type) -> Any:

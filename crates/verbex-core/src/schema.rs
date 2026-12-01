@@ -99,7 +99,21 @@ pub struct Leaf {
     pub constraints: Constraints,
 }
 
-/// `minimum`/`maximum` (exact decimal strings) and string length bounds.
+/// A compiled `pattern` (unanchored search, as in JSON Schema). Compared by source.
+#[derive(Clone, Debug)]
+pub struct Pattern(pub regex::Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+impl Eq for Pattern {}
+
+/// Compiled-size cap for `pattern`, so a hostile schema cannot exhaust memory.
+const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+
+/// `minimum`/`maximum` (exact decimal strings), string length bounds and `pattern`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Constraints {
     /// (bound, exclusive)
@@ -107,6 +121,7 @@ pub struct Constraints {
     pub maximum: Option<(String, bool)>,
     pub min_length: Option<u64>,
     pub max_length: Option<u64>,
+    pub pattern: Option<Pattern>,
 }
 
 impl Constraints {
@@ -150,7 +165,17 @@ impl Constraints {
             num("exclusiveMaximum")?.map(|m| (m, true)),
             false,
         );
-        Ok(Constraints { minimum, maximum, min_length: len("minLength")?, max_length: len("maxLength")? })
+        let pattern = match obj.get("pattern") {
+            None => None,
+            Some(Value::String(src)) => Some(Pattern(
+                regex::RegexBuilder::new(src)
+                    .size_limit(PATTERN_SIZE_LIMIT)
+                    .build()
+                    .map_err(|e| Error::Schema(format!("{at}: unsupported 'pattern' {src:?}: {e}")))?,
+            )),
+            Some(_) => return Err(Error::Schema(format!("{at}: 'pattern' must be a string"))),
+        };
+        Ok(Constraints { minimum, maximum, min_length: len("minLength")?, max_length: len("maxLength")?, pattern })
     }
 
     /// Checks a normalized value; returns the violated keyword, if any.
@@ -172,13 +197,16 @@ impl Constraints {
                 }
                 None
             }
-            LeafKind::String => {
+            LeafKind::String | LeafKind::Date => {
                 let n = value.chars().count() as u64;
                 if self.min_length.is_some_and(|m| n < m) {
                     return Some("minLength");
                 }
                 if self.max_length.is_some_and(|m| n > m) {
                     return Some("maxLength");
+                }
+                if self.pattern.as_ref().is_some_and(|p| !p.0.is_match(value)) {
+                    return Some("pattern");
                 }
                 None
             }
@@ -209,7 +237,7 @@ const ANNOTATIONS: &[&str] = &[
 const IGNORED_VALIDATION: &[&str] = &["minItems", "uniqueItems", "multipleOf"];
 /// Enforced after normalization (see `Constraints`).
 const ENFORCED_VALIDATION: &[&str] = &[
-    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "pattern",
 ];
 const STRUCTURAL: &[&str] = &[
     "type", "properties", "items", "enum", "format", "$ref", "anyOf", "oneOf",
@@ -505,10 +533,27 @@ mod tests {
 
     #[test]
     fn rejects_unknown() {
-        let s = json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "x"}}});
+        let s = json!({"type": "object", "properties": {"a": {"type": "string", "not": {}}}});
+        assert!(compile(&s).is_err());
+        // Look-around is not in the linear-time regex dialect: rejected at compile time, never ignored.
+        let s = json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "(?=x)"}}});
         assert!(compile(&s).is_err());
         let s = json!({"type": "object", "properties": {"a": {"allOf": []}}});
         assert!(compile(&s).is_err());
+    }
+
+    #[test]
+    fn pattern_is_enforced() {
+        let s = json!({"type": "object", "properties": {
+            "invoice": {"type": "string", "pattern": "^INV-[0-9]{4}$"},
+            "zip": {"type": "string", "pattern": "[0-9]{5}"}
+        }});
+        let p = compile(&s).unwrap();
+        let (inv, zip) = (&p.leaves[0], &p.leaves[1]);
+        assert_eq!(inv.constraints.violation(&inv.kind, "INV-0042"), None);
+        assert_eq!(inv.constraints.violation(&inv.kind, "INV-42"), Some("pattern"));
+        assert_eq!(zip.constraints.violation(&zip.kind, "ZIP 90210"), None); // unanchored, as in JSON Schema
+        assert_eq!(zip.constraints.violation(&zip.kind, "9021"), Some("pattern"));
     }
 
     #[test]
