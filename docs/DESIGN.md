@@ -399,6 +399,21 @@ The synthetic curriculum does not transfer to real text at all: dialogue state f
 
 Next: drop SQuAD as training data (keep its unanswerable questions as an abstention probe), train on MultiWOZ + synth for longer, and use the medium config.
 
+**E8 / E8g: MultiWOZ + synth, medium.** The E6 recipe (medium, 16,000 steps, half the synthetic documents over invented schemas), with 40% of training documents drawn from MultiWOZ. E8 starts from the medium pretrained checkpoint and E8g from scratch. Both runs were interrupted once and continued from `--resume` checkpoints, so they are not bit-reproducible from a single command. One seed each.
+
+| Run | Synth in-domain F1 / fab. | Job F1 / fab. | Job enum F1 | SQuAD F1 / fab. | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|---|
+| E6 (synth only, pretrained) | 0.94 / 2.0% | **0.76** / 10.0% | **0.56** | 0.00 / 3.5% | 0.08 / 52% | pass |
+| E8g (scratch) | 0.94 / 0.8% | 0.68 / 15.2% | 0.04 | 0.00 / 0.6% | 0.78 / 8.0% | 0.978 |
+| E8 (pretrained) | 0.94 / **0.5%** | 0.72 / **6.2%** | 0.01 | 0.00 / 3.6% | **0.88** / 6.3% | 0.976 |
+
+1. **Real-data extraction works when the model is big enough and trained long enough.** MultiWOZ F1 rises from 0.08 (E6) to 0.88, with fabrication at 6%. Unlike E7, synthetic in-domain accuracy is not lost (0.94), and both exports pass the agreement check.
+2. **Pretraining helps clearly here:** on MultiWOZ, E8 reaches 0.88 against E8g's 0.78. On the held-out job domain, its fabrication is 6.2% against 15.2%. This is the largest pretraining effect so far, but it is one seed per arm.
+3. **Regression: enum fields on unseen schemas collapse.** On job enums, recall is 0.004 against E6's 0.39. The model abstains rather than fabricates (enum fabrication is 0%), so job F1 drops 0.76 → 0.72, while job fabrication improves from 10.0% to 6.2%. A likely cause: MultiWOZ contributes most of the enum examples, and 51% of its enum labels are absent (synth: 25%). They are also drawn from one small, fixed value vocabulary. The choice head therefore learns to answer familiar values and to abstain on unfamiliar ones.
+4. **Calibration:** E8 at margin scale ×0.1 gives job F1 0.71 at 5.1% fabrication. E6 needed ×0.5 to reach a similar fabrication level, at F1 0.62 / 5.2%.
+
+Next: fix the enum regression without losing MultiWOZ. Candidates are down-sampling MultiWOZ's absent categorical slots toward the synthetic null rate, capping enum leaves per MultiWOZ document, and raising the share of invented-schema enums.
+
 ## 12. Repository map
 
 ```text
