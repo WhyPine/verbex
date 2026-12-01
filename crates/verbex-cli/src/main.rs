@@ -3,12 +3,16 @@
 //! ```text
 //! verbex extract --model m.vbx --schema schema.json [--input doc.txt] [--data-only] [--strict]
 //!     --strict: exit with code 3 (output still printed) when a `required` field is null
+//! verbex batch --model m.vbx --schema schema.json [--input docs.jsonl] [--text-key text] [--id-key id] [--strict]
+//!     one JSON object (or bare JSON string) per input line -> one result line per input, in order:
+//!     {"line":N,"id":...,"result":{...}} or {"line":N,"id":...,"error":"..."}; a summary goes to stderr.
+//!     Exit 1 if any line failed, else 3 with --strict if any result is incomplete, else 0.
 //! verbex spec [--config base|tiny|path.json]      # tensor spec for the exporter
 //! verbex random-model --out m.vbx [--config tiny] [--seed 0]
 //! verbex hash-suite --model m.vbx --suite tests/suite.jsonl   # determinism check
 //! ```
 
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 use verbex_core::model::{param_spec, Config};
 use verbex_core::{testing, Extractor};
@@ -69,6 +73,78 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             if args.iter().any(|a| a == "--strict") && !out.missing_required.is_empty() {
                 return Err(Incomplete(out.missing_required.join(", ")).into());
+            }
+        }
+        "batch" => {
+            let model = arg(&args, "--model").ok_or("--model is required")?;
+            let schema_path = arg(&args, "--schema").ok_or("--schema is required")?;
+            let schema_text =
+                std::fs::read_to_string(&schema_path).map_err(|e| format!("{schema_path}: {e}"))?;
+            let schema: serde_json::Value =
+                serde_json::from_str(&schema_text).map_err(|e| format!("{schema_path}: {e}"))?;
+            // Fail on a bad schema before reading any input.
+            verbex_core::schema::compile(&schema).map_err(|e| e.to_string())?;
+            let text_key = arg(&args, "--text-key").unwrap_or_else(|| "text".into());
+            let id_key = arg(&args, "--id-key").unwrap_or_else(|| "id".into());
+            let ex = Extractor::from_file(&model).map_err(|e| e.to_string())?;
+            let input: Box<dyn std::io::BufRead> = match arg(&args, "--input") {
+                Some(p) => Box::new(std::io::BufReader::new(
+                    std::fs::File::open(&p).map_err(|e| format!("{p}: {e}"))?,
+                )),
+                None => Box::new(std::io::BufReader::new(std::io::stdin())),
+            };
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            let (mut n, mut complete, mut incomplete, mut failed) = (0usize, 0usize, 0usize, 0usize);
+            for (i, line) in input.lines().enumerate() {
+                let line = line.map_err(|e| format!("reading input: {e}"))?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                n += 1;
+                let lineno = i + 1;
+                let parsed: Result<(serde_json::Value, String), String> =
+                    match serde_json::from_str::<serde_json::Value>(&line) {
+                        Ok(serde_json::Value::String(t)) => Ok((serde_json::Value::Null, t)),
+                        Ok(serde_json::Value::Object(o)) => {
+                            let id = o.get(&id_key).cloned().unwrap_or(serde_json::Value::Null);
+                            match o.get(&text_key).and_then(serde_json::Value::as_str) {
+                                Some(t) => Ok((id, t.to_string())),
+                                None => Err(format!("no string field {text_key:?}")),
+                            }
+                        }
+                        Ok(_) => Err("line must be a JSON object or string".into()),
+                        Err(e) => Err(format!("invalid JSON: {e}")),
+                    };
+                let rec = match parsed.and_then(|(id, t)| {
+                    ex.extract_value(&t, &schema).map(|r| (id, r)).map_err(|e| e.to_string())
+                }) {
+                    Ok((id, r)) => {
+                        if r.missing_required.is_empty() {
+                            complete += 1;
+                        } else {
+                            incomplete += 1;
+                        }
+                        format!("{{\"line\":{lineno},\"id\":{id},\"result\":{}}}", r.to_json())
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        let id = serde_json::from_str::<serde_json::Value>(&line)
+                            .ok()
+                            .and_then(|v| v.get(&id_key).cloned())
+                            .unwrap_or(serde_json::Value::Null);
+                        serde_json::json!({"line": lineno, "id": id, "error": e}).to_string()
+                    }
+                };
+                writeln!(out, "{rec}").map_err(|e| format!("writing output: {e}"))?;
+            }
+            out.flush().map_err(|e| format!("writing output: {e}"))?;
+            eprintln!("{n} documents: {complete} complete, {incomplete} incomplete, {failed} failed");
+            if failed > 0 {
+                return Err(format!("{failed} of {n} lines failed"));
+            }
+            if args.iter().any(|a| a == "--strict") && incomplete > 0 {
+                return Err(Incomplete(format!("{incomplete} of {n} documents")).into());
             }
         }
         "spec" => {

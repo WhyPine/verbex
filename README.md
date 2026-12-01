@@ -72,6 +72,7 @@ else:
 ```
 
 - **The CLI can gate on it:** `verbex extract --strict ...` still prints the result but exits with code **3** when required fields are missing. Shell pipelines and CI jobs can branch on that exit code.
+- **Batch mode:** `verbex batch --model m.vbx --schema invoice.schema.json --input docs.jsonl > results.jsonl` reads one `{"id": ..., "text": ...}` object, or a bare JSON string, per line. It writes one result per line in input order: `{"line": N, "id": ..., "result": {...}}`, or `{"line": N, "id": ..., "error": "..."}` for a bad line, without stopping the batch. A summary (complete / incomplete / failed) goes to stderr. The exit code is 1 if any line failed, or 3 with `--strict` if any result is incomplete. Use `--text-key` and `--id-key` for other field names.
 - **Results are reproducible:** `output_hash` is identical for identical input on every machine, and `run_id` keys a cache, so re-running a batch is idempotent.
 
 ## Performance
