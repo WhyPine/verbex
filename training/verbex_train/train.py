@@ -150,6 +150,8 @@ def main(argv=None):
     ap.add_argument("--enum-aug", type=float, default=0.0,
                     help="with --synth and --data: per-property probability of perturbing a --data record's enum "
                          "options (shuffle, subset, distractors); see data.augment_enums")
+    ap.add_argument("--enum-aug-synth", type=float, default=0.0,
+                    help="with --synth: the same enum perturbation applied to synthetic documents")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -178,6 +180,14 @@ def main(argv=None):
         from .synth import HELDOUT_DOMAINS, TRAIN_DOMAINS, dataset, mixed_sampler
 
         synth_sample = mixed_sampler(args.seed, TRAIN_DOMAINS, args.random_frac)
+        if args.enum_aug_synth > 0:
+            from .data import augment_enums
+            from .synth import VOCAB
+
+            base_synth = synth_sample
+
+            def synth_sample():
+                return augment_enums(base_synth(), rng, VOCAB, args.enum_aug_synth)
         if real:
             from .data import augment_enums
             from .synth import VOCAB
