@@ -441,7 +441,7 @@ Next: attack the fixed vocabulary directly. During training, rename and shuffle 
 | E10 | 0.94 / **0.2%** | 0.71 / **4.0%** | 0.88 / 0.25 / 0.38 / 2.6% | 0.85 / 7.8% | 0.978 |
 
 1. **Memorized option sets were the main cause of the enum regression.** Job enum F1 recovers from 0.01 to 0.38, two thirds of the way back to E6, and the recovered answers are precise (0.88, against E9's 0.51). Unlike E9, the model reads the options instead of simply abstaining less.
-2. **Fabrication on the unseen domain is the lowest of any run:** 4.0%, against 6.2% for E8 and 10.0% for E6, at the same job F1 (0.71 against 0.72). In-domain fabrication is 0.2%.
+2. **Fabrication on the unseen domain is the lowest of any run** (but see *E10 seeds* below: this was a lucky seed): 4.0%, against 6.2% for E8 and 10.0% for E6, at the same job F1 (0.71 against 0.72). In-domain fabrication is 0.2%.
 3. **MultiWOZ costs a little:** F1 is 0.85 against 0.88, and fabrication 7.8% against 6.3%. That is a small price compared with E9's.
 4. **Calibration:** at margin scale ×0.1, job F1 is 0.69 at 3.4% fabrication, and in-domain fabrication is 0.0%.
 
@@ -464,6 +464,22 @@ Next: close the rest of the enum gap. Candidates are a higher `--enum-aug`, appl
 Verdict: E11 is not adopted. `--enum-aug-synth` stays, off by default. E10 remains the reference recipe, but held-out fabrication cannot be compared reliably from one seed per arm.
 
 Next: before more recipe changes, run E10 with two more seeds (`--seed 1`, `--seed 2`) to measure the variance of job fabrication and enum F1. Every comparison from here needs error bars.
+
+**E10 seeds: run-to-run variance.** The E10 recipe repeated with `--seed 1` and `--seed 2`, each run straight through. A seed changes the initial order of training data and augmentation, and also which 400 documents train.py's own evaluation draws. The "common sets" columns therefore re-evaluate all three models on the same seed-0 documents (`scripts/calibrate_runs.py`, no margins), which isolates model variance.
+
+| Seed | Job F1 / fab. (common sets) | Synth in-domain fab. (common sets) | Job enum P / R / F1 / fab. (own sets) | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|
+| 0 | 0.71 / 4.0% | 0.2% | 0.88 / 0.25 / 0.38 / 2.6% | 0.85 / 7.8% | 0.978 |
+| 1 | 0.73 / 11.9% | 1.6% | 0.59 / 0.37 / 0.45 / 23.7% | 0.88 / 7.7% | 0.977 |
+| 2 | 0.73 / 10.3% | 0.9% | 0.91 / 0.42 / 0.58 / 5.1% | 0.87 / 8.3% | 0.982 |
+| **mean** | **0.72 / 8.7%** | 0.9% | – / – / **0.47** / – | **0.87 / 7.9%** | |
+
+1. **Held-out fabrication is noisy across seeds:** 4.0–11.9% on identical test documents. Seed 0's 4.0% was a lucky draw. The E8 (6.2%), E10 (4.0%) and E11 (13.7%) fabrication differences all fall inside this spread, and so does E6's 10.0%. **Recipe changes since E6 have not been shown to move held-out fabrication.** Job F1 is stable (0.71–0.73).
+2. **The enum fix is real.** Enum F1 is 0.38–0.58 (mean 0.47) against E8's 0.01, and E6's 0.56 is inside the range. Enum precision varies, though: seed 1 fabricates on 24% of absent enum fields.
+3. **MultiWOZ does not pay for the enum fix.** The mean is 0.87 against E8's 0.88, so the 0.85 single-seed figure in E10 was also noise.
+4. **Calibration narrows but does not remove the spread.** At precision target 0.95 with no scaling, job fabrication is 2.1 / 5.8 / 5.2% at job F1 0.38 / 0.49 / 0.44. At ×0.1 it is 3.4 / 10.7 / 8.9%.
+
+Verdict: E10 stands as the recipe, on the strength of enums and MultiWOZ, not fabrication. From here, a recipe change counts only if it beats the seed spread above: about ±4 points of job fabrication and ±0.1 of enum F1. Held-out fabrication of roughly 9% at default margins is now the main open problem.
 
 ## 12. Repository map
 
