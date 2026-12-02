@@ -431,6 +431,24 @@ Verdict: E9 is worse than E8 overall and is not adopted. `--null-enum-keep` stay
 
 Next: attack the fixed vocabulary directly. During training, rename and shuffle MultiWOZ enum options per document, for example by mapping `"cheap"/"moderate"/"expensive"` to synonyms or arbitrary labels that still occur in the text, so the choice head has to read the options instead of memorizing them. Also raise the share of invented-schema enums in the synthetic half.
 
+**E10: enum option augmentation, medium, pretrained.** The E8 recipe on the original MultiWOZ data, plus `train.py --enum-aug 0.75`. For each MultiWOZ enum property, with probability 0.75 per sampled document, the option list is shuffled, may be cut to a random subset (the gold value is always kept) and may gain one to three distractor words from the synthetic vocabulary. Labels are unchanged, so every answer is still grounded in the text. One seed, run straight through.
+
+| Run | Synth in-domain F1 / fab. | Job F1 / fab. | Job enum P / R / F1 / fab. | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|
+| E6 | 0.94 / 2.0% | **0.76** / 10.0% | 0.97 / 0.39 / **0.56** / 0% | 0.08 / 52% | pass |
+| E8 | 0.94 / 0.5% | 0.72 / 6.2% | 0.33 / 0.00 / 0.01 / 0% | **0.88** / **6.3%** | 0.976 |
+| E9 | 0.95 / 2.9% | 0.72 / 11.5% | 0.51 / 0.11 / 0.18 / 11.5% | 0.80 / 16.7% | 0.982 |
+| E10 | 0.94 / **0.2%** | 0.71 / **4.0%** | 0.88 / 0.25 / 0.38 / 2.6% | 0.85 / 7.8% | 0.978 |
+
+1. **Memorized option sets were the main cause of the enum regression.** Job enum F1 recovers from 0.01 to 0.38, two thirds of the way back to E6, and the recovered answers are precise (0.88, against E9's 0.51). Unlike E9, the model reads the options instead of simply abstaining less.
+2. **Fabrication on the unseen domain is the lowest of any run:** 4.0%, against 6.2% for E8 and 10.0% for E6, at the same job F1 (0.71 against 0.72). In-domain fabrication is 0.2%.
+3. **MultiWOZ costs a little:** F1 is 0.85 against 0.88, and fabrication 7.8% against 6.3%. That is a small price compared with E9's.
+4. **Calibration:** at margin scale ×0.1, job F1 is 0.69 at 3.4% fabrication, and in-domain fabrication is 0.0%.
+
+Verdict: E10 replaces E8 as the best recipe. It trades 0.03 of MultiWOZ F1 for working enums on new schemas and the lowest held-out fabrication so far. One seed, so the 0.38 vs 0.01 enum gap is far outside seed noise, but the 0.85 vs 0.88 MultiWOZ gap may not be.
+
+Next: close the rest of the enum gap. Candidates are a higher `--enum-aug`, applying the same perturbation to the synthetic fixed-domain enums, and a second seed to put error bars on E8 against E10.
+
 ## 12. Repository map
 
 ```text
