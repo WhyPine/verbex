@@ -449,6 +449,22 @@ Verdict: E10 replaces E8 as the best recipe. It trades 0.03 of MultiWOZ F1 for w
 
 Next: close the rest of the enum gap. Candidates are a higher `--enum-aug`, applying the same perturbation to the synthetic fixed-domain enums, and a second seed to put error bars on E8 against E10.
 
+**E11: stronger enum augmentation, also on synthetic documents.** The E10 recipe with `--enum-aug 0.9` (up from 0.75) and `--enum-aug-synth 0.5`, which applies the same perturbation to half the enum properties of synthetic documents. It was interrupted twice and continued from `--resume` checkpoints at steps 1,500 and 5,500. One seed.
+
+| Run | Synth in-domain F1 / fab. | Job F1 / fab. | Job enum P / R / F1 / fab. | Job boolean F1 | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|---|
+| E6 | 0.94 / 2.0% | **0.76** / 10.0% | 0.97 / 0.39 / **0.56** / 0% | 0.55 | 0.08 / 52% | pass |
+| E10 | 0.94 / **0.2%** | 0.71 / **4.0%** | 0.88 / 0.25 / 0.38 / 2.6% | 0.49 | 0.85 / **7.8%** | 0.978 |
+| E11 | 0.94 / 1.2% | 0.72 / 13.7% | 0.92 / 0.22 / 0.35 / 1.3% | **0.70** | **0.86** / 9.1% | 0.982 |
+
+1. **More augmentation does not close the enum gap.** Job enum F1 is 0.35 against E10's 0.38, within what one seed can explain. Precision stays high (0.92). The remaining gap to E6 is recall, which augmenting the options does not address.
+2. **Held-out fabrication jumps from 4.0% to 13.7%,** and it does not come from enums (1.3%). Calibration does not recover it: at ×0.1, job F1 is 0.70 at 12.0% fabrication. Boolean F1 rises from 0.49 to 0.70, so the model answers more readily across the board. Run to run, E6 → E8 → E9 → E10 → E11 job fabrication has ranged from 4% to 15% with small recipe changes. **That spread is most likely seed variance, so E10's 4.0% may itself be a lucky draw.**
+3. MultiWOZ is unchanged within noise: 0.86 against 0.85.
+
+Verdict: E11 is not adopted. `--enum-aug-synth` stays, off by default. E10 remains the reference recipe, but held-out fabrication cannot be compared reliably from one seed per arm.
+
+Next: before more recipe changes, run E10 with two more seeds (`--seed 1`, `--seed 2`) to measure the variance of job fabrication and enum F1. Every comparison from here needs error bars.
+
 ## 12. Repository map
 
 ```text
