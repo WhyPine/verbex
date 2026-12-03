@@ -173,6 +173,13 @@ def main(argv=None):
     ap.add_argument("--enum-aug", type=float, default=0.0,
                     help="with --synth and --data: per-property probability of perturbing a --data record's enum "
                          "options (shuffle, subset, distractors); see data.augment_enums")
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="keep an exponential moving average of the weights with this decay (e.g. 0.9995) "
+                         "and export it instead of the final weights; 0 = off")
+    ap.add_argument("--ema-from", type=float, default=None,
+                    help="fraction of steps before the EMA starts (default: --qat-from)")
+    ap.add_argument("--ema-recal", type=int, default=400,
+                    help="documents used to re-observe activation ranges for the EMA weights")
     ap.add_argument("--enum-aug-synth", type=float, default=0.0,
                     help="with --synth: the same enum perturbation applied to synthetic documents")
     args = ap.parse_args(argv)
@@ -236,6 +243,8 @@ def main(argv=None):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.1)
     qat_step = int(args.steps * args.qat_from)
+    ema_step = int(args.steps * (args.qat_from if args.ema_from is None else args.ema_from))
+    ema: dict | None = None
     ckpt_path, start = args.out + ".ckpt", 0
     if args.resume:
         if os.path.exists(ckpt_path):
@@ -246,6 +255,7 @@ def main(argv=None):
             rng.setstate(ck["rng"])
             torch.set_rng_state(ck["torch_rng"].cpu())
             start = ck["step"]
+            ema = ck.get("ema")
             if start > qat_step:
                 model.set_qat(True)
             # The synthetic generator's own stream restarts, so a resumed run is not bit-identical to an unbroken one.
@@ -257,7 +267,7 @@ def main(argv=None):
     for step in range(start, args.steps):
         if args.ckpt_every and step > start and step % args.ckpt_every == 0:
             torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                        "rng": rng.getstate(), "torch_rng": torch.get_rng_state(), "step": step}, ckpt_path + ".tmp")
+                        "rng": rng.getstate(), "torch_rng": torch.get_rng_state(), "step": step, "ema": ema}, ckpt_path + ".tmp")
             os.replace(ckpt_path + ".tmp", ckpt_path)
         if step == qat_step:
             model.set_qat(True)
@@ -272,11 +282,28 @@ def main(argv=None):
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
+        if args.ema and step >= ema_step:
+            with torch.no_grad():
+                if ema is None:
+                    ema = {k: p.detach().clone() for k, p in model.named_parameters()}
+                    print(f"step {step}: weight EMA on (decay {args.ema})")
+                else:
+                    for k, p in model.named_parameters():
+                        ema[k].mul_(args.ema).add_(p.detach(), alpha=1 - args.ema)
         if step % 100 == 0 or step == args.steps - 1:
             pm = {k: sum(v) / len(v) for k, v in parts.items()}
             print(f"step {step:5d}  loss {total:.4f}  " + "  ".join(f"{k} {v:.3f}" for k, v in pm.items())
                   + f"  {time.time() - t0:.0f}s", flush=True)
 
+    if ema is not None:
+        # Swap in the averaged weights, then re-observe activation ranges for them:
+        # the observers' absmax buffers were tracked on the live weights.
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                p.copy_(ema[k])
+            for _ in range(args.ema_recal):
+                forward_logits(model, encode_example(sample(), c), dev)
+        print(f"loaded EMA weights; re-observed activations on {args.ema_recal} documents")
     model.eval()
     torch.save({"config": c.to_dict(), "state": model.state_dict(), "qat": model.qat}, args.out + ".pt")
     data = export(model, args.out, meta={"trained_on": ("synth" if args.synth else "toy" if args.toy else "") + (" + " + ",".join(args.data) if args.data else ""), "steps": args.steps})
