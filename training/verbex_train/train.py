@@ -89,6 +89,29 @@ def float_predict(model: VerbexModel, e: Encoded, dev) -> list:
     return preds
 
 
+def agreement(model: VerbexModel, data: bytes, records: list[dict], c: Config, dev) -> tuple[float, int]:
+    """Fraction of leaf decisions on which the float model and the exported integer engine agree."""
+    import verbex
+
+    agree = n = 0
+    ex = verbex.Extractor(data)
+    for rec in records:
+        e = encode_example(rec, c)
+        fp = float_predict(model, e, dev)
+        out = ex.extract(rec["text"], rec["schema"])
+        by_path = {p.path: (p.start, p.end) for p in out.provenance}
+        for leaf, pred in zip(e.leaves, fp):
+            n += 1
+            got = out.data.get(leaf["path"])
+            if pred is None:
+                agree += got is None
+            elif pred[0] == "span":
+                agree += by_path.get(leaf["path"]) == (pred[1], pred[2])
+            else:
+                agree += got == leaf["candidates"][pred[1]]["value"]
+    return agree / max(n, 1), n
+
+
 def _num(s):
     try:
         return Decimal(str(s))
@@ -260,25 +283,7 @@ def main(argv=None):
     print(f"exported {args.out} ({len(data) / 1e6:.2f} MB)")
 
     # Float vs integer agreement and engine accuracy on held-out data.
-    agree = n = 0
-    import verbex
-
-    ex = verbex.Extractor(data)
-    for rec in held:
-        e = encode_example(rec, c)
-        fp = float_predict(model, e, dev)
-        out = ex.extract(rec["text"], rec["schema"])
-        by_path = {p.path: (p.start, p.end) for p in out.provenance}
-        for leaf, pred in zip(e.leaves, fp):
-            n += 1
-            got = out.data.get(leaf["path"])
-            if pred is None:
-                agree += got is None
-            elif pred[0] == "span":
-                agree += by_path.get(leaf["path"]) == (pred[1], pred[2])
-            else:
-                agree += got == leaf["candidates"][pred[1]]["value"]
-    rate = agree / max(n, 1)
+    rate, n = agreement(model, data, held, c, dev)
     print(f"float-vs-integer decision agreement: {rate:.3f} over {n} fields")
     if args.synth:
         from .evaluate import evaluate

@@ -481,6 +481,17 @@ Next: before more recipe changes, run E10 with two more seeds (`--seed 1`, `--se
 
 Verdict: E10 stands as the recipe, on the strength of enums and MultiWOZ, not fabrication. From here, a recipe change counts only if it beats the seed spread above: about ±4 points of job fabrication and ±0.1 of enum F1. Held-out fabrication of roughly 9% at default margins is now the main open problem.
 
+**Soup: averaging the three E10 seeds' weights (negative).** `scripts/average_models.py` averages the float weights of the three E10 runs uniformly, then exports the result. All three start from the same pretrained checkpoint, so the hope was that they share a loss basin, which makes weight averaging work for fine-tunes in the literature.
+
+| Model | Synth in-domain F1 / fab. | Job F1 / fab. | Job enum F1 | MultiWOZ F1 | Float/int agreement |
+|---|---|---|---|---|---|
+| E10 (seed mean) | 0.94 / 0.9% | 0.72 / 8.7% | 0.47 | 0.87 | 0.977–0.982 |
+| Soup of 3 | 0.67 / 19.5% | 0.60 / 14.9% | 0.00 | 0.25 | **0.897 (fails)** |
+
+The averaged model is broken, and not only in quantization: enum and boolean heads collapse to 0, and MultiWOZ falls to 0.25. After 16,000 steps at learning rate 2e-3, the seeds have moved into different basins, so the pretrained init is too far back to hold them together. Weight averaging across independent runs is ruled out for this recipe. The script is kept, since averaging still applies to checkpoints *within* one run, which do share a basin.
+
+Next: reduce variance inside a single run. The main candidate is an exponential moving average of the weights over the QAT phase: one model, with no inference cost. (The one-cycle schedule already anneals the learning rate to near zero, so a lower final rate is not a separate lever.)
+
 ## 12. Repository map
 
 ```text
