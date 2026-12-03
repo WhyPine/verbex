@@ -505,6 +505,16 @@ Next: reduce variance inside a single run. The main candidate is an exponential 
 
 Verdict: not adopted. One seed with two resumes cannot separate a 2-point calibrated gain from noise, and the enum recall loss is beyond the seed spread. `--ema` stays in train.py and is off by default. The enum loss suggests the EMA lags too far behind the enum heads, which move most late in training. A later try could start the EMA later or use a shorter half-life (decay 0.999).
 
+**E13: a later, shorter EMA (negative).** Same as E12, but the EMA starts at step 14,400 (`--ema-from 0.9`) with decay 0.999, a half-life of about 700 steps. The run went straight through, with no resumes.
+
+| Run | Job F1 / fab. (common sets) | Job enum P / R / F1 / fab. | MultiWOZ F1 / fab. | Job F1 / fab. at precision 0.95 | Float/int agreement |
+|---|---|---|---|---|---|
+| E10 seed 1 | 0.73 / 11.9% | 0.59 / 0.37 / 0.45 / 23.7% | 0.88 / 7.7% | 0.49 / 5.8% | 0.977 |
+| E12 seed 1 | 0.70 / 6.9% | 0.96 / 0.11 / 0.19 / 1.1% | 0.86 / 8.8% | 0.48 / 3.7% | 0.974 |
+| E13 seed 1 | 0.72 / 8.2% | 0.64 / 0.16 / 0.26 / 2.2% | 0.86 / 9.6% | 0.43 / 5.7% | 0.982 |
+
+The shorter average does not bring back enum recall: F1 is 0.26, still far below 0.45. So the enum loss is not lag. It comes with weight averaging itself, or with the different stream of training data that a seed-1 rerun sees. The fabrication gain shrinks to 3.7 points, inside the seed spread. The calibrated gain is gone (5.7% against 5.8%). Verdict: weight EMA is closed as a lever for this recipe. `--ema` stays off by default.
+
 ## 12. Repository map
 
 ```text
