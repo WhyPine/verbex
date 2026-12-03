@@ -515,6 +515,26 @@ Verdict: not adopted. One seed with two resumes cannot separate a 2-point calibr
 
 The shorter average does not bring back enum recall: F1 is 0.26, still far below 0.45. So the enum loss is not lag. It comes with weight averaging itself, or with the different stream of training data that a seed-1 rerun sees. The fabrication gain shrinks to 3.7 points, inside the seed spread. The calibrated gain is gone (5.7% against 5.8%). Verdict: weight EMA is closed as a lever for this recipe. `--ema` stays off by default.
 
+**Baseline B1: GLiNER2 base against Verbex E10.** `scripts/baseline_gliner2.py` runs GLiNER2 (`fastino/gliner2-base-v1`: 205M parameters, 846 MB float, Apache-2.0) and Verbex E10 seed 0 (12.5 MB integer model) on the same 400 documents per set. Both are scored with the same rules. GLiNER2's text answers go through Verbex's own leaf normalization, as the gold spans do. Only top-level leaves are scored, because GLiNER2's structures are flat. The job set and MultiWOZ have no nested leaves; the in-domain set loses 28% of its leaves. Enum and boolean fields go to GLiNER2 as `choices`. Timing is on a 16-thread CPU.
+
+| System | Synth in-domain F1 / fab. | **Job (unseen schema) F1 / fab.** | Job P / R | MultiWOZ F1 / fab. | ms/doc (job / MultiWOZ) |
+|---|---|---|---|---|---|
+| Verbex E10 s0 | 0.96 / 0.0% | 0.71 / 4.0% | 0.91 / 0.58 | 0.85 / 7.8% | 101 / 120 |
+| GLiNER2 @0.5 | 0.91 / 28.7% | **0.93** / 30.2% | 0.89 / 0.96 | 0.61 / 59.0% | 88 / 392 |
+| GLiNER2 @0.9 | 0.91 / 21.8% | **0.93** / 27.2% | 0.90 / 0.95 | 0.65 / 30.6% | 88 / 392 |
+
+Job F1 / fabrication by kind (date / integer / number / string / enum / boolean):
+
+- Verbex: 0.96/0% · 0.79/0% · 0.54/0% · 0.77/9% · 0.38/3% · 0.49/2%
+- GLiNER2 @0.9: 1.00/0% · 0.96/0% · 0.87/0% · 0.96/8% · 0.86/100% · 0.85/100%
+
+1. **On an unseen schema, GLiNER2 is far better, and the gap is recall.** Its job F1 is 0.93 against 0.71. Most of its 27–30% fabrication comes from `choices` fields, which it always answers. On extractive fields it fabricates no more than Verbex (strings 8% against 9%, numbers 0% against 0%) and recalls far more: number F1 is 0.87 against 0.54.
+2. **Verbex's abstention threshold cannot close the gap.** Negative margins (`calibrate_runs.py --scales -0.1 … -1`) raise job recall only from 0.58 to 0.73, at 28% fabrication, and F1 peaks at 0.75. Verbex's misses are wrong or missing spans, not values held back by caution.
+3. **Verbex wins where it was trained.** On MultiWOZ it is ahead (0.85 against 0.65) and 3× faster on those longer documents, but MultiWOZ is in Verbex's training data. The synthetic in-domain set is Verbex's own generator. Neither is a zero-shot result for Verbex.
+4. **Where Verbex already competes:** a 68× smaller file (12.5 MB against 846 MB), the same CPU speed on short documents and faster on long ones, bit-identical output on every platform, and no ungrounded values. **Where it does not yet:** zero-shot accuracy on new schemas, the main use case for both tools.
+
+Verdict: Verbex is not yet an effective general-purpose alternative to GLiNER2. The gap comes from what it learned, not from its threshold: generalizing to new field names and descriptions needs far more diverse labelled data than one synthetic generator plus MultiWOZ. GLiNER2 is Apache-2.0, so it can serve as a free, local teacher. The next experiment distils it: GLiNER2 labels diverse real text against varied field inventories, and Verbex trains on those labels.
+
 ## 12. Repository map
 
 ```text
