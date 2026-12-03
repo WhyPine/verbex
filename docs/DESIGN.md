@@ -492,6 +492,19 @@ The averaged model is broken, and not only in quantization: enum and boolean hea
 
 Next: reduce variance inside a single run. The main candidate is an exponential moving average of the weights over the QAT phase: one model, with no inference cost. (The one-cycle schedule already anneals the learning rate to near zero, so a lower final rate is not a separate lever.)
 
+**E12: weight EMA over the QAT phase (not adopted; mixed).** E10 seed 1 plus `--ema 0.9995`. From step 12,000, when QAT starts, train.py keeps an exponential moving average of the weights. At the end it loads the averaged weights, re-observes activation ranges on 400 documents, and exports. The run stopped twice, so it was resumed from checkpoints at steps 5,000 and 10,000. A resume restarts the synthetic data stream, so E12 is the same seed as E10 seed 1 but not an exact replay.
+
+| Run | Job F1 / fab. (common sets) | Job enum P / R / F1 / fab. | MultiWOZ F1 / fab. | Job F1 / fab. at precision 0.95 | Float/int agreement |
+|---|---|---|---|---|---|
+| E10 seed 1 | 0.73 / 11.9% | 0.59 / 0.37 / 0.45 / 23.7% | 0.88 / 7.7% | 0.49 / 5.8% | 0.977 |
+| E12 seed 1 | 0.70 / 6.9% | 0.96 / 0.11 / 0.19 / 1.1% | 0.86 / 8.8% | 0.48 / 3.7% | 0.974 |
+
+1. **The EMA model is more conservative.** Job fabrication falls by 5 points, just outside the ±4-point seed spread. Recall falls with it, and job F1 drops from 0.73 to 0.70.
+2. **Enums pay for it.** Enum precision rises to 0.96, but recall collapses to 0.11, so enum F1 is 0.19. That is 0.26 below its pair and outside the ±0.1 spread. MultiWOZ slips from 0.88 to 0.86, inside the spread.
+3. **Calibration shows a small real gain.** At the same precision target (0.95), E12 fabricates 3.7% against 5.8% at about the same F1 (0.48 against 0.49). So part of the gain is a better ranking of answers, not just a higher threshold.
+
+Verdict: not adopted. One seed with two resumes cannot separate a 2-point calibrated gain from noise, and the enum recall loss is beyond the seed spread. `--ema` stays in train.py and is off by default. The enum loss suggests the EMA lags too far behind the enum heads, which move most late in training. A later try could start the EMA later or use a shorter half-life (decay 0.999).
+
 ## 12. Repository map
 
 ```text
