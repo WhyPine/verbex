@@ -32,9 +32,31 @@ def gold_value(sj, path, lab, tb, vx):
     return None if norm is None else json.loads(norm, parse_float=Decimal)
 
 
+def gold_values(sj, path, lab, tb, vx):
+    """Every acceptable value: the span, plus any `alts` spans (e.g. each labelled party mention)."""
+    if lab is None or "choice" in lab:
+        return [gold_value(sj, path, lab, tb, vx)]
+    out = []
+    for s, e in [lab["span"]] + lab.get("alts", []):
+        v = gold_value(sj, path, {"span": [s, e]}, tb, vx)
+        if v is not None:
+            out.append(v)
+    return out or [None]
+
+
+def _canon(v):
+    """Strings compare with whitespace collapsed, case folded and edge punctuation dropped."""
+    return " ".join(v.split()).strip(" .,;:'\"").casefold() if isinstance(v, str) else v
+
+
+def matches(got, wants) -> bool:
+    return any(w is not None and _same(_canon(got), _canon(w)) for w in wants)
+
+
 def score(records, predict, vx):
     """predict(rec, leaves) -> {path: value or None}. Returns the evaluate.py report shape."""
     c = defaultdict(lambda: defaultdict(int))
+    cf = defaultdict(lambda: defaultdict(int))
     t0 = time.perf_counter()
     for rec in records:
         sj = json.dumps(rec["schema"])
@@ -46,17 +68,17 @@ def score(records, predict, vx):
             lab = rec["labels"].get(path)
             if path not in rec["labels"] or (isinstance(lab, dict) and lab.get("ignore")):
                 continue
-            want = gold_value(sj, path, lab, tb, vx)
+            wants = gold_values(sj, path, lab, tb, vx)
             got = got_all.get(path)
-            k = c[l["kind"]]
-            if want is None:
-                k["gold_null"] += 1
-                k["fabricated"] += got is not None
-            else:
-                k["gold"] += 1
-            if got is not None:
-                k["emitted"] += 1
-                k["correct"] += want is not None and _same(got, want)
+            for k in (c[l["kind"]], cf[path]):
+                if wants == [None]:
+                    k["gold_null"] += 1
+                    k["fabricated"] += got is not None
+                else:
+                    k["gold"] += 1
+                if got is not None:
+                    k["emitted"] += 1
+                    k["correct"] += matches(got, wants)
     secs = time.perf_counter() - t0
 
     def summarize(k):
@@ -72,6 +94,7 @@ def score(records, predict, vx):
         for key, v in k.items():
             total[key] += v
     return {"overall": summarize(total), "by_kind": {kind: summarize(k) for kind, k in sorted(c.items())},
+            "by_field": {f: summarize(k) for f, k in sorted(cf.items())},
             "documents": len(records), "ms_per_doc": round(1000 * secs / max(1, len(records)), 1)}
 
 
@@ -129,6 +152,7 @@ def main(argv=None):
     ap.add_argument("--threshold", type=float, action="append", help="GLiNER2 thresholds (default 0.5)")
     ap.add_argument("--n", type=int, default=400)
     ap.add_argument("--eval-data", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--no-synth", action="store_true", help="skip the synthetic in-domain and job sets")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -138,8 +162,8 @@ def main(argv=None):
     from verbex import _verbex as vx
 
     torch.set_num_threads(16)
-    sets = {"in_domain_flat": dataset(args.n, 10_000, TRAIN_DOMAINS),
-            "heldout_domain_job": dataset(args.n, 20_000, HELDOUT_DOMAINS)}
+    sets = {} if args.no_synth else {"in_domain_flat": dataset(args.n, 10_000, TRAIN_DOMAINS),
+                                     "heldout_domain_job": dataset(args.n, 20_000, HELDOUT_DOMAINS)}
     for spec in args.eval_data:
         name, path = spec.split("=", 1)
         sets[name] = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()][: args.n]

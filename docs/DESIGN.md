@@ -554,6 +554,39 @@ Distillation made almost everything worse, far beyond the seed spread. Job fabri
 
 A third of the dose and stricter labels protect MultiWOZ, but string fabrication on the job set stays at 42%. Even 13% distilled text teaches Verbex to fill a string field with a related-looking span. Number recall rises from 0.40 to 0.65, the one clear gain. Integer and date recall fall. Verdict: not adopted. String distillation from GLiNER2 is closed. Numeric-only distillation is left as a narrower follow-up.
 
+**B2: few-shot race on real contracts (CUAD).** CUAD v1 has 510 commercial contracts labelled by lawyers (CC-BY-4.0). `scripts/cuad_to_records.py` turns each contract into two windows:
+
+- **Cover:** the first 3,000 characters. Fields: document_name, party, agreement_date and effective_date.
+- **Law:** about 2,000 characters around the governing-law clause. Field: governing_law, the jurisdiction only.
+
+Short values are cut deterministically out of the lawyers' clauses. A value that exists but falls outside the window is ignored. Contracts are split by a hash of the title into 388 train and 122 test (244 records, 440 gold values, 64 gold nulls). Matching collapses whitespace, folds case and accepts any labelled party mention.
+
+Zero-shot, GLiNER2 reaches F1 0.64 (34% fabrication), and Verbex E10 reaches 0.00: it abstains on raw contract text. `scripts/fewshot_cuad.py` then fine-tunes both on the first N training contracts.
+
+- **Verbex:** starts from E10, 1,500 steps at lr 5e-4, 80% contracts and 20% synthetic replay. The exported integer model is scored. Agreement is 0.973–0.979.
+- **GLiNER2:** library defaults, 10 epochs, bf16. fp16 AMP skipped every step in a smoke test.
+
+| Contracts | Verbex F1 / fab. | GLiNER2 F1 / fab. | Verbex ms/doc | GLiNER2 ms/doc |
+|---|---|---|---|---|
+| 50 | 0.42 / 25% | 0.86 / 39% | 151 | 345 |
+| 200 | 0.62 / 28% | 0.87 / 61% | 167 | 374 |
+| 388 | 0.66 / 20% | 0.89 / 56% | 167 | 357 |
+
+F1 for each field at 388 contracts (Verbex / GLiNER2):
+
+| Field | Verbex | GLiNER2 |
+|---|---|---|
+| governing_law | 0.92 | 0.96 |
+| agreement_date | 0.84 | 0.95 |
+| effective_date | 0.74 | 0.75 |
+| document_name | 0.60 | 0.95 |
+| party | 0.36 | 0.81 |
+
+GLiNER2 wins on F1 at every size and learns from far fewer examples. Verbex closes the gap only on short, pattern-like values (jurisdiction, dates). It still trails badly on long, free-form spans: titles and party names, which are often in capitals, broken across lines, or 5–15 words long. Verbex fabricates less than GLiNER2 (20% against 56%) and runs about 2× faster on CPU at 1/68 the size. However, its F1 gap of 0.23 on real business documents is the main shortfall. Likely causes:
+
+- The span-length prior learned from synthetic data, where values are short.
+- Too few fine-tuning steps for long-span heads.
+
 ## 12. Repository map
 
 ```text
