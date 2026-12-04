@@ -124,7 +124,7 @@ Over 90% of the time goes to the 12-layer global transformer over about 1,500 pa
 
 ### 4.4 Decoding rules (all integer; ties broken toward the smallest index)
 
-- **Span:** maximize `start_s + end_e` over s ≤ e < s + L_max. Ties go to the smallest e, then the smallest s. A monotonic-deque scan makes this O(n) per field.
+- **Span:** maximize `start_s + end_e` over s ≤ e < s + L_max. Ties go to the smallest e, then the smallest s. A monotonic-deque scan makes this O(n) per field. Word-edge rule (E16): a span may not start or end inside a run of ASCII letters or a run of ASCII digits. A letter–digit switch and any non-ASCII byte count as edges, so scripts written without spaces are unaffected.
 - **Choice:** maximize `score_k`. Ties go to the smallest k.
 - **Abstain:** the result is null if `null_logit + margin ≥ best_logit`. The margin is calibrated per kind (string, number, date, choice) on held-out data, to a target precision, and stored in the model file.
 - **Array slot:** present if any leaf in the slot is non-null. Present slots are emitted in slot order.
@@ -586,6 +586,20 @@ GLiNER2 wins on F1 at every size and learns from far fewer examples. Verbex clos
 
 - The span-length prior learned from synthetic data, where values are short.
 - Too few fine-tuning steps for long-span heads.
+
+**E16: word-edge span decoding (adopted).** On CUAD, most of Verbex's party and title errors were boundary errors: 'UNICATIONS CORPORATION', 'AL MAINTENANCE AGREEMENT', 'Yas', 'Strategic Alliance Agreemen'. The byte-level span head can put an edge in the middle of a word. The decoder now forbids span edges inside a run of ASCII letters or ASCII digits (§4.4). It is implemented in the engine's `best_span` and mirrored in train.py's float decoder. No retraining is needed. The same models are scored before and after:
+
+| Set | Before F1 / fab. | Word edges F1 / fab. |
+|---|---|---|
+| Synthetic in-domain (E10) | 0.956 / 0.0% | **0.995** / 0.0% (string 0.92 → 1.00) |
+| Job, unseen schema (E10) | 0.708 / 4.0% | 0.709 / 4.0% |
+| MultiWOZ (E10) | 0.856 / 7.8% | 0.856 / 7.8% |
+| CUAD, 50 contracts | 0.420 / 25.0% | **0.477** / 21.9% |
+| CUAD, 388 contracts | 0.660 / 20.3% | **0.706** / 18.8% |
+
+At 388 contracts, party F1 rises from 0.36 to 0.44, document_name from 0.60 to 0.68 and governing_law from 0.92 to 0.95. Float/integer agreement is unchanged or better on every set: in-domain 0.923 → 0.929, job 0.960 → 0.961, CUAD 0.828 → 0.851. Golden determinism digests are re-pinned. Verdict: adopted.
+
+The gap to GLiNER2 on CUAD narrows from 0.23 to 0.18 F1. Two issues remain. Party names are still weak (0.44 against 0.81). The contract-tuned model also has low float/integer agreement on contracts (0.85): the float model abstains where the integer engine answers.
 
 ## 12. Repository map
 

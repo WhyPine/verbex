@@ -386,6 +386,24 @@ pub struct DocState {
     /// Cross-attention keys/values over the patches, one per field block.
     /// Field-independent, so computed once per document.
     field_kv: Vec<Kv>,
+    /// Byte `i` may start a span: it does not continue a run of ASCII letters
+    /// or of ASCII digits begun at `i - 1` (see `word_edges`).
+    can_start: Vec<bool>,
+    /// Byte `i` may end a span (inclusive): the run does not continue at `i + 1`.
+    can_end: Vec<bool>,
+}
+
+/// Span edges allowed by the word-edge rule: a span may not cut through a run
+/// of ASCII letters or a run of ASCII digits ("Yas|kawa", "97|07"). A switch
+/// between letters and digits ("25|mg") and any non-ASCII byte are edges, so
+/// scripts written without spaces are unaffected.
+pub fn word_edges(text: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    let class = |b: u8| if b.is_ascii_alphabetic() { 1 } else if b.is_ascii_digit() { 2 } else { 0 };
+    let joined = |i: usize| class(text[i]) != 0 && class(text[i]) == class(text[i + 1]);
+    let n = text.len();
+    let can_start = (0..n).map(|i| i == 0 || !joined(i - 1)).collect();
+    let can_end = (0..n).map(|i| i + 1 == n || !joined(i)).collect();
+    (can_start, can_end)
 }
 
 fn pool_mean(x: &[i8], d: usize) -> Vec<i8> {
@@ -575,7 +593,7 @@ impl Model {
             )));
         }
         if text.is_empty() {
-            return Ok(DocState { n_bytes: 0, bytes: vec![], patches: vec![], n_patches: 0, field_kv: vec![] });
+            return Ok(DocState { n_bytes: 0, bytes: vec![], patches: vec![], n_patches: 0, field_kv: vec![], can_start: vec![], can_end: vec![] });
         }
         let (d, dl) = (c.d_model, c.d_local);
         let x = self.local_encode(text);
@@ -600,7 +618,8 @@ impl Model {
         let bytes = self.byte_norm.rows(&r);
         let field_kv = self.field.iter().map(|b| Self::kv(b, &patches)).collect();
         debug_assert_eq!(patches.len(), starts.len() * d);
-        Ok(DocState { n_bytes: text.len(), bytes, n_patches: starts.len(), patches, field_kv })
+        let (can_start, can_end) = word_edges(text);
+        Ok(DocState { n_bytes: text.len(), bytes, n_patches: starts.len(), patches, field_kv, can_start, can_end })
     }
 
     fn encode_text_pooled(&self, text: &[u8]) -> Vec<i8> {
@@ -649,7 +668,7 @@ impl Model {
         (start, end)
     }
 
-    /// Best span by `start_s + end_e`, `s <= e < s + max_span`.
+    /// Best span by `start_s + end_e`, `s <= e < s + max_span`, edges per `word_edges`.
     /// Ties: smallest `e`, then smallest `s`. Returns `[s, e)` and its logit.
     fn best_span(&self, f: &[i8], doc: &DocState) -> Option<(usize, usize, i64)> {
         if doc.n_bytes == 0 {
@@ -662,14 +681,19 @@ impl Model {
         for e in 0..doc.n_bytes {
             // Monotonic deque of start candidates in [e-l+1, e]; keeps the
             // earliest index among equal scores.
-            while dq.back().is_some_and(|&j| start[j] < start[e]) {
-                dq.pop_back();
+            if doc.can_start[e] {
+                while dq.back().is_some_and(|&j| start[j] < start[e]) {
+                    dq.pop_back();
+                }
+                dq.push_back(e);
             }
-            dq.push_back(e);
             while dq.front().is_some_and(|&j| j + l <= e) {
                 dq.pop_front();
             }
-            let s = *dq.front().unwrap();
+            let Some(&s) = dq.front() else { continue };
+            if !doc.can_end[e] {
+                continue;
+            }
             let score = start[s] + end[e];
             if best.is_none_or(|(_, _, b)| score > b) {
                 best = Some((s, e + 1, score));
@@ -784,5 +808,23 @@ impl Model {
     /// SHA-256 of the model file.
     pub fn fingerprint_bytes(&self) -> [u8; 32] {
         self.fingerprint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_edges;
+
+    #[test]
+    fn word_edges_forbid_cuts_inside_runs() {
+        let (s, e) = word_edges(b"Yaskawa 25mg 9707.99");
+        let starts: Vec<usize> = (0..s.len()).filter(|&i| s[i]).collect();
+        let ends: Vec<usize> = (0..e.len()).filter(|&i| e[i]).collect();
+        // "Yaskawa" only at 0..=6; "25" / "mg" split at the digit-letter switch.
+        assert_eq!(starts, vec![0, 7, 8, 10, 12, 13, 17, 18]);
+        assert_eq!(ends, vec![6, 7, 9, 11, 12, 16, 17, 19]);
+        // Non-ASCII bytes are always edges.
+        let (s, e) = word_edges("日本".as_bytes());
+        assert!(s.iter().all(|&b| b) && e.iter().all(|&b| b));
     }
 }

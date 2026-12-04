@@ -64,6 +64,15 @@ def loss_fn(model: VerbexModel, e: Encoded, dev, parts: dict | None = None) -> t
     return torch.cat(losses).mean()
 
 
+def word_edges(text: bytes) -> tuple[list[bool], list[bool]]:
+    """Mirror of the engine's word-edge rule: no span edge inside a run of ASCII letters or digits."""
+    cls = [1 if chr(b).isascii() and chr(b).isalpha() else 2 if 48 <= b <= 57 else 0 for b in text]
+    joined = [cls[i] != 0 and cls[i] == cls[i + 1] for i in range(len(text) - 1)]
+    can_start = [i == 0 or not joined[i - 1] for i in range(len(text))]
+    can_end = [i + 1 == len(text) or not joined[i] for i in range(len(text))]
+    return can_start, can_end
+
+
 @torch.no_grad()
 def float_predict(model: VerbexModel, e: Encoded, dev) -> list:
     """Float-model decode with the engine's rules (for float-vs-integer comparison)."""
@@ -75,6 +84,8 @@ def float_predict(model: VerbexModel, e: Encoded, dev) -> list:
         T = st.shape[1]
         s_idx = torch.arange(T, device=dev)
         valid = (s_idx[None, :] <= s_idx[:, None]) & (s_idx[:, None] - s_idx[None, :] < L)  # [e, s]
+        can_start, can_end = word_edges(bytes(e.ids.tolist()))
+        valid &= torch.tensor(can_end, device=dev)[:, None] & torch.tensor(can_start, device=dev)[None, :]
         for j, leaf in enumerate(idx.tolist()):
             sc = (en[j][:, None] + st[j][None, :]).masked_fill(~valid, float("-inf"))
             best = int(sc.argmax())

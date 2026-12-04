@@ -15,7 +15,7 @@ use verbex_core::{Config, Extractor};
 /// case). With that key removed, the original 12 cases reproduce the 0.2.0 digest exactly.
 /// 0.2.0 was verified identical on x86_64-pc-windows-msvc (debug, release, target-cpu=native),
 /// i686-pc-windows-msvc and wasm32-wasip1 (Node WASI); CI re-checks 0.3.0 on its matrix.
-const GOLDEN: &str = "a52f56894c1cf7986b4c6a3bf32674b3cc17f9e40740e5b8d62dda5fcbbad730";
+const GOLDEN: &str = "1711ffd8a829bddac618b6690e83dff248f171ccb45cc55c67aa4db054206352";
 
 fn suite() -> Vec<(String, serde_json::Value)> {
     // Embedded at compile time so the test runs without a filesystem (WASI, embedded).
@@ -45,7 +45,7 @@ fn golden_suite_digest() {
 
 /// Same suite with tiny windows, so long-document windowing and merging are
 /// covered by the cross-platform check too.
-const GOLDEN_WINDOWED: &str = "add6b70599c8f68f254c181ce031cbc23181b8dfaff0058a96ccfd614160c798";
+const GOLDEN_WINDOWED: &str = "fdbaf4ee80b3e3169741452bb6db756fa66a34fad20f5b7835754c05eeb0327e";
 
 #[test]
 fn golden_windowed_digest() {
