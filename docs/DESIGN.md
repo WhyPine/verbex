@@ -535,6 +535,15 @@ Job F1 / fabrication by kind (date / integer / number / string / enum / boolean)
 
 Verdict: Verbex is not yet an effective general-purpose alternative to GLiNER2. The gap comes from what it learned, not from its threshold: generalizing to new field names and descriptions needs far more diverse labelled data than one synthetic generator plus MultiWOZ. GLiNER2 is Apache-2.0, so it can serve as a free, local teacher. The next experiment distils it: GLiNER2 labels diverse real text against varied field inventories, and Verbex trains on those labels.
 
+**E14: distilling GLiNER2 on web text (negative).** `scripts/distill_gliner2.py` cuts 30,000 windows of up to 1,200 characters from FineWeb-Edu. For each window, GLiNER2 is asked for 20 random fields from a 68-field general inventory: people, places, works, quantities, years, prices, and dates under their own names. No field uses a word of the job domain. Answers at confidence ≥ 0.85 become span labels, answers between 0.3 and 0.85 are ignored in the loss, and fields not returned become nulls. Each record keeps every answered field, then absent fields up to 8. The data has 50,431 spans, 132,510 nulls and 61,123 ignored fields. E14 is E10 seed 0 with `--data mwoz distill --data-frac 0.6`, so each real source gets 30% of batches.
+
+| Run | Job F1 / fab. | Job P / R | Job string F1 / fab. | Job integer R | Job enum F1 / fab. | MultiWOZ F1 / fab. | Float/int agreement |
+|---|---|---|---|---|---|---|---|
+| E10 s0 | 0.71 / 4.0% | 0.91 / 0.58 | 0.77 / 9% | 0.65 | 0.38 / 3% | 0.85 / 7.8% | 0.978 |
+| E14 | 0.66 / 24.6% | 0.73 / 0.60 | 0.71 / 40% | 0.18 | 0.59 / 42% | 0.74 / 12.2% | 0.968 |
+
+Distillation made almost everything worse, far beyond the seed spread. Job fabrication is 6× higher, mostly on strings (9% to 40%). Integer recall collapses (0.65 to 0.18), and MultiWOZ loses 0.11 F1. The teacher's positives are often loose semantic matches ("website" → "political blogs"), so Verbex learned to point at related-looking spans. The integer fields in the inventory are almost all calendar years or large counts, so "integer" came to mean "year" and small counts like years of experience were dropped. Enum recall rose, but only by fabricating. Verdict: not adopted. The data and script are kept for a smaller, cleaner dose.
+
 ## 12. Repository map
 
 ```text
