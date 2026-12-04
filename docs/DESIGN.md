@@ -601,6 +601,15 @@ At 388 contracts, party F1 rises from 0.36 to 0.44, document_name from 0.60 to 0
 
 The gap to GLiNER2 on CUAD narrows from 0.23 to 0.18 F1. Two issues remain. Party names are still weak (0.44 against 0.81). The contract-tuned model also has low float/integer agreement on contracts (0.85): the float model abstains where the integer engine answers.
 
+**E17: every labelled mention is a span target (adopted).** CUAD labels each mention of a party ("eGain Communications Corporation", "eGain"), and scoring accepts any of them. Training used only the first. The span loss now uses the log-sum-exp over every acceptable span (`span` plus `alts`) as the target. Only data with `alts` changes, and today that is CUAD. Retrained at 388 contracts with otherwise identical settings and word-edge decoding:
+
+| | F1 | P | R | Fab. | Party F1 | Title F1 | Agreement |
+|---|---|---|---|---|---|---|---|
+| E16 (first mention only) | 0.706 | 0.74 | 0.67 | 18.8% | 0.44 | 0.68 | 0.979 |
+| E17 (all mentions) | **0.725** | 0.76 | 0.69 | 23.4% | **0.55** | 0.65 | 0.989 |
+
+Fabrication rises by 3 of the 64 null fields, which is within noise at this size. Verdict: adopted. The gap to GLiNER2 (0.89) is now 0.16 F1.
+
 ## 12. Repository map
 
 ```text

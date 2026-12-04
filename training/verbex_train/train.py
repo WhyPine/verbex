@@ -48,7 +48,8 @@ def loss_fn(model: VerbexModel, e: Encoded, dev, parts: dict | None = None) -> t
         n = null[idx]
         # Joint normalizer over {null} U {(s, e)} with the factorized score start_s + end_e.
         lz = torch.logsumexp(torch.stack([n, torch.logsumexp(st, -1) + torch.logsumexp(en, -1)], -1), -1)
-        tgt = torch.stack([n[j] if t is None else st[j, t[0]] + en[j, t[1]] for j, t in enumerate(e.span_targets)])
+        tgt = torch.stack([n[j] if t is None else torch.logsumexp(torch.stack([st[j, a] + en[j, b] for a, b in t]), 0)
+                           for j, t in enumerate(e.span_targets)])
         losses.append(lz - tgt)
         if parts is not None:
             parts.setdefault("span", []).append(float((lz - tgt).mean()))

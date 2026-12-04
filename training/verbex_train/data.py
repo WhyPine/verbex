@@ -69,7 +69,7 @@ class Encoded:
     q_ngrams: torch.Tensor
     q_mask: torch.Tensor
     span_leaves: list[int]          # indices into leaves
-    span_targets: list[tuple[int, int] | None]  # (start, end_inclusive) or None
+    span_targets: list[list[tuple[int, int]] | None]  # acceptable (start, end_inclusive) spans, or None
     choice_leaves: list[int]
     choice_cands: list[list[int]]   # candidate ids into `cand_texts`
     choice_targets: list[int]       # 0 = null, k+1 = candidate k
@@ -109,9 +109,10 @@ def encode_example(rec: dict, c: Config) -> Encoded:
         else:
             tgt = None
             if lab is not None and "span" in lab:
-                s, e = lab["span"]
-                if 0 <= s < e <= len(text) and e - s <= c.max_span:
-                    tgt = (s, e - 1)
+                # Every acceptable span (the label plus its `alts`) is a target.
+                ok = sorted({(s, e - 1) for s, e in [lab["span"]] + lab.get("alts", [])
+                             if 0 <= s < e <= len(text) and e - s <= c.max_span})
+                tgt = ok or None
             span_leaves.append(i)
             span_targets.append(tgt)
     return Encoded(ids, ng, pidx, len(starts), q_ids, q_ng, q_mask, span_leaves, span_targets,
