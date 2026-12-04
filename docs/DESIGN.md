@@ -544,6 +544,16 @@ Verdict: Verbex is not yet an effective general-purpose alternative to GLiNER2. 
 
 Distillation made almost everything worse, far beyond the seed spread. Job fabrication is 6× higher, mostly on strings (9% to 40%). Integer recall collapses (0.65 to 0.18), and MultiWOZ loses 0.11 F1. The teacher's positives are often loose semantic matches ("website" → "political blogs"), so Verbex learned to point at related-looking spans. The integer fields in the inventory are almost all calendar years or large counts, so "integer" came to mean "year" and small counts like years of experience were dropped. Enum recall rose, but only by fabricating. Verdict: not adopted. The data and script are kept for a smaller, cleaner dose.
 
+**E15: a smaller, cleaner distillation dose (negative).** The data is regenerated with `--pos 0.95` and ten more small-count integer fields (children, members, rank, episodes …): 40,667 spans, 134,884 nulls, 69,322 ignored. The mix is `--data mwoz mwoz mwoz distill --data-frac 0.53`, so MultiWOZ keeps its 40% of batches and the distilled data gets 13%.
+
+| Run | Job F1 / fab. | Job string F1 / fab. | Job number / integer / date R | Job enum F1 / fab. | MultiWOZ F1 / fab. | Job fab. at precision 0.95 |
+|---|---|---|---|---|---|---|
+| E10 s0 | 0.71 / 4.0% | 0.77 / 9% | 0.40 / 0.65 / 0.93 | 0.38 / 3% | 0.85 / 7.8% | 2.1% |
+| E14 | 0.66 / 24.6% | 0.71 / 40% | 0.38 / 0.18 / 0.96 | 0.59 / 42% | 0.74 / 12.2% | 2.2% |
+| E15 | 0.67 / 18.9% | 0.69 / 42% | 0.65 / 0.45 / 0.68 | 0.51 / 24% | 0.86 / 9.4% | 7.3% |
+
+A third of the dose and stricter labels protect MultiWOZ, but string fabrication on the job set stays at 42%. Even 13% distilled text teaches Verbex to fill a string field with a related-looking span. Number recall rises from 0.40 to 0.65, the one clear gain. Integer and date recall fall. Verdict: not adopted. String distillation from GLiNER2 is closed. Numeric-only distillation is left as a narrower follow-up.
+
 ## 12. Repository map
 
 ```text
