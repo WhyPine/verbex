@@ -610,6 +610,27 @@ The gap to GLiNER2 on CUAD narrows from 0.23 to 0.18 F1. Two issues remain. Part
 
 Fabrication rises by 3 of the 64 null fields, which is within noise at this size. Verdict: adopted. The gap to GLiNER2 (0.89) is now 0.16 F1.
 
+**E18: longer fine-tunes and a span "inside" head (both negative).** All runs use 388 contracts, word-edge decoding and the all-mentions loss.
+
+| Run | F1 | Fab. | Party | Title | Agreement |
+|---|---|---|---|---|---|
+| E17: 1,500 steps, lr 5e-4 | 0.725 | 23.4% | 0.55 | 0.65 | 0.989 |
+| 3,000 steps, lr 3e-4 | 0.725 | 23.4% | 0.56 | 0.68 | 0.988 |
+| 3,000 steps, lr 5e-4 | 0.741 | 21.9% | 0.55 | 0.68 | 0.988 |
+| 3,000 steps, lr 5e-4, inside head | 0.709 | 34.4% | 0.50 | 0.73 | 0.980 |
+
+Training longer gains at most 0.016 F1 on a single seed, so it is not adopted as a default.
+
+After E17, the 128 remaining errors break down as follows:
+
+- 52 abstentions. Lowering the abstention margin would not fix them: of the 102 abstained leaves that had a candidate, only 24 had the right one.
+- 26 spans that start too late ('August 2019' for "1 August 2019").
+- 26 spans on the wrong entity.
+- 13 spans that run too long.
+- 9 spans that end too early.
+
+The inside head adds a per-byte score summed over the span: `start_s + end_e + Σ inside_i`. It is zero-initialized, and prefix sums fold it into the start and end scores, so integer decoding stays O(n). It helped titles but raised fabrication from 22% to 34% and lowered every other field. Verdict: not adopted, and the code is reverted. A remaining lever is more realistic training documents with long multi-word names.
+
 ## 12. Repository map
 
 ```text

@@ -53,7 +53,7 @@ def train_verbex(recs_path, n, args):
     cmd = [sys.executable, "-W", "ignore", "-u", "-m", "verbex_train.train", "--synth", "--random-frac", "0.5",
            "--config", "medium", "--init", args.verbex_init, "--data", recs_path, "--data-frac", str(args.data_frac),
            "--steps", str(args.verbex_steps), "--lr", str(args.verbex_lr), "--qat-from", "0", "--eval", "200",
-           "--seed", "0", "--out", out]
+           "--seed", "0", "--out", out] + args.verbex_extra
     with open(out + ".log", "w") as log:
         subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=os.path.join(ROOT, "training"))
     return out
@@ -83,6 +83,7 @@ def main(argv=None):
     ap.add_argument("--verbex-steps", type=int, default=1500)
     ap.add_argument("--verbex-lr", type=float, default=5e-4)
     ap.add_argument("--data-frac", type=float, default=0.8)
+    ap.add_argument("--verbex-extra", nargs="*", default=[], help="extra train.py flags, e.g. --span-inside")
     ap.add_argument("--gliner-epochs", type=int, default=10)
     ap.add_argument("--workdir", default="../target")
     ap.add_argument("--out", required=True)
