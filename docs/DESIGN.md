@@ -631,6 +631,23 @@ After E17, the 128 remaining errors break down as follows:
 
 The inside head adds a per-byte score summed over the span: `start_s + end_e + Σ inside_i`. It is zero-initialized, and prefix sums fold it into the start and end scores, so integer decoding stays O(n). It helped titles but raised fabrication from 22% to 34% and lowered every other field. Verdict: not adopted, and the code is reverted. A remaining lever is more realistic training documents with long multi-word names.
 
+**E19: synthetic contract windows in base training (adopted).** `verbex_train/contracts_synth.py` generates 20,000 documents with no downloads. 65% are cover windows: filing headers with decoy dates, titles in capitals or with amendment prefixes, long multi-word party names with aliases, and 13 date formats. The other 35% are governing-law windows that include decoy jurisdictions (state of incorporation, venue, notice addresses). Text is hard-wrapped through values. Labels cover every mention of a value, and the role a field asks for is always named in the text. The recipe is E10's, with these contracts taking the 13% batch share that E15's distilled data used. Disclosure: the synthetic field-name synonyms include CUAD's key names (`party`, `document_name`, `effective_date`, …). No CUAD text is used, but the zero-shot CUAD number below is not a truly unseen schema.
+
+| | in-domain | job | MultiWOZ | CUAD zero-shot | Agreement |
+|---|---|---|---|---|---|
+| E10 (3 seeds) | 0.94–0.95 | 0.708–0.726 / 4–12% | 0.855–0.876 | 0.00 | 0.978 |
+| E19 | 0.974 / 1.9% | 0.694 / 10.3% | 0.865 / 7.5% | 0.547 / 28% | 0.990 |
+
+The general sets stay within seed spread. Job is 0.014 below the lowest E10 seed, and its fabrication rate falls inside the seed range. CUAD few-shot results, with the same fine-tune recipe (1,500 steps, lr 5e-4) started from E19 rather than E10:
+
+| Start | 50 contracts | 388 contracts | Party (388) | Title (388) | Agreement | ms/doc |
+|---|---|---|---|---|---|---|
+| E10 + E16/E17 | 0.477 | 0.725 / 23.4% | 0.55 | 0.65 | 0.989 | ~160 |
+| E19 | **0.776** / 21.9% | **0.800** / 23.4% | **0.70** | **0.72** | 0.988 | 191–214 |
+| GLiNER2 (B2) | 0.86 / 39% | 0.89 / 56% | | | | 345–374 |
+
+With 50 contracts, Verbex now gets within 0.09 F1 of GLiNER2 at well under half its fabrication rate. The gap at 388 contracts is 0.09 F1. Verdict: adopted as the base for contract fine-tunes.
+
 ## 12. Repository map
 
 ```text
